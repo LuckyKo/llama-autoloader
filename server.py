@@ -2862,11 +2862,22 @@ class ModelManager:
         coarse system delta, and the desktop's own VRAM moves), the shortfall may be
         tolerated per ``models.vram.marginal_shortfall_mb`` — but only while the hard count
         cap still has room. The engine's own fit check remains the final authority.
+
+        With a single slot (``max_loaded_models <= 1``) the memory-aware room-making is
+        inapplicable: there is never a second resident to co-load, so a load is just the
+        legacy LRU swap — evict the current model on every model change. The memory-aware
+        branch is therefore skipped entirely in that case (it is what caused the
+        evict-then-refuse clobbering that stranded the slot empty).
         """
-        if not self.vram_admission_enabled:
+        if not self.vram_admission_enabled or self.max_loaded_models <= 1:
             # Legacy path: evict LRU only when the hard count cap is reached. The cap
             # check after the eviction is what refuses a "soft cap" (the 2026-10-31
             # double-load that died at the Windows commit limit).
+            #
+            # Also taken whenever max_loaded_models <= 1: with a single slot there is no
+            # co-load to fit, so the memory-aware mechanism (look-ahead guard, evict-to-fit,
+            # marginal shortfall, evict-all-for-unknown) must not run — just swap the
+            # current model out on every new model change, as it did before.
             result = await self._evict_lru_if_needed(model_id)
             self._require_engine_gone(
                 result,

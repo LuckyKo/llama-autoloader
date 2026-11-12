@@ -305,9 +305,12 @@ async def test_evicts_lru_until_need_fits(tmp_path):
 
 
 async def test_count_cap_forces_eviction_even_when_memory_fits(tmp_path):
-    mgr = _manager(tmp_path, max_loaded=1)
+    # max_loaded >= 2 keeps the memory-aware mechanism active; a full count cap
+    # (two residents at cap 2) forces an eviction even when memory would fit.
+    mgr = _manager(tmp_path, max_loaded=2)
     artifact = _artifact(tmp_path)
     _resident(mgr, "a.gguf")
+    _resident(mgr, "b.gguf")
     gpus = [_gpu(free=20000)]
     mgr.gpus = lambda: gpus
     mgr.system_ram = lambda: {"free_mb": 80000}
@@ -316,7 +319,7 @@ async def test_count_cap_forces_eviction_even_when_memory_fits(tmp_path):
 
     await _admit(mgr, cfg, artifact)
 
-    assert mgr.loaded == {}                            # cap wins over free memory
+    assert len(mgr.loaded) == 1                        # cap (2) forced one eviction
     assert "target.gguf" in mgr._occupancy_reservations
 
 
@@ -400,12 +403,13 @@ async def test_other_load_reservation_reduces_available_memory(tmp_path):
 async def test_marginal_shortfall_admitted_after_eviction(tmp_path):
     """A 9MB post-eviction gap must not turn a working load into a refusal.
 
-    Replays the real shape: one resident holding the only slot, the profile's need is
-    9MB above what is free after the eviction.
+    Two residents at the count cap; the profile's need is 9MB above what is free
+    after both are evicted, so the load is admitted via the marginal tolerance.
     """
-    mgr = _manager(tmp_path, max_loaded=1, marginal=64)
+    mgr = _manager(tmp_path, max_loaded=2, marginal=64)
     artifact = _artifact(tmp_path)
     _resident(mgr, "a.gguf")
+    _resident(mgr, "b.gguf")
     before = [_gpu(0, free=20000, uuid="GPU-aaaa"),
               _gpu(1, free=10240, uuid="GPU-bbbb")]
     after = [_gpu(0, free=20000, uuid="GPU-aaaa"),
@@ -423,15 +427,16 @@ async def test_marginal_shortfall_admitted_after_eviction(tmp_path):
 
     await _admit(mgr, cfg, artifact)
 
-    assert mgr.loaded == {}                     # the resident was still evicted
+    assert mgr.loaded == {}                     # both residents were evicted
     assert mgr._occupancy_reservations["target.gguf"]["gpus_mb"] == {
         "GPU-aaaa": 5000, "GPU-bbbb": 10000}
 
 
 async def test_shortfall_beyond_tolerance_is_refused_with_the_gap_named(tmp_path):
-    mgr = _manager(tmp_path, max_loaded=1, marginal=64)
+    mgr = _manager(tmp_path, max_loaded=2, marginal=64)
     artifact = _artifact(tmp_path)
     _resident(mgr, "a.gguf")
+    _resident(mgr, "b.gguf")
     before = [_gpu(0, free=20000, uuid="GPU-aaaa"),
               _gpu(1, free=10240, uuid="GPU-bbbb")]
     after = [_gpu(0, free=20000, uuid="GPU-aaaa"),
@@ -468,9 +473,10 @@ async def test_zero_tolerance_is_strict(tmp_path):
 
 async def test_marginal_shortfall_never_bypasses_the_count_cap(tmp_path):
     """A tolerated gap still may not raise the resident count above the hard cap."""
-    mgr = _manager(tmp_path, max_loaded=1, marginal=64)
+    mgr = _manager(tmp_path, max_loaded=2, marginal=64)
     artifact = _artifact(tmp_path)
     _resident(mgr, "pinned.gguf", pinned=True)
+    _resident(mgr, "pinned2.gguf", pinned=True)
     gpus = [_gpu(free=9991, uuid="GPU-aaaa")]
     mgr.gpus = lambda: gpus
     mgr.system_ram = lambda: {"free_mb": 80000}
@@ -481,7 +487,7 @@ async def test_marginal_shortfall_never_bypasses_the_count_cap(tmp_path):
                                           "pinned.gguf \\(pinned\\)"):
         await _admit(mgr, cfg, artifact)
 
-    assert list(mgr.loaded) == ["pinned.gguf"]
+    assert set(mgr.loaded) == {"pinned.gguf", "pinned2.gguf"}
     assert mgr._occupancy_reservations == {}
 
 
@@ -640,7 +646,7 @@ async def test_look_ahead_refuses_without_evicting_when_cap_blocks_marginal(tmp_
     candidate there is no room to marginal-admit. The loop would destroy the candidate and
     then refuse; the guard refuses without touching it.
     """
-    mgr = _manager(tmp_path, max_loaded=1, marginal=64)
+    mgr = _manager(tmp_path, max_loaded=2, marginal=64)
     artifact = _artifact(tmp_path)
     _resident(mgr, "pinned.gguf", pinned=True)   # fills the cap, never evictable
     _resident_footprint(mgr, "a.gguf", gpus_mb={"GPU-aaaa": 5000}, ram_mb=0)
@@ -665,6 +671,36 @@ async def test_look_ahead_refuses_without_evicting_when_cap_blocks_marginal(tmp_
     assert evicted == []                         # never tried to evict the measured one
     assert set(mgr.loaded) == {"pinned.gguf", "a.gguf"}
     assert mgr._occupancy_reservations == {}
+
+
+async def test_single_slot_disables_memory_mechanism_and_swaps(tmp_path):
+    """max_loaded_models=1 -> the memory-aware mechanism is off; just swap.
+
+    With a single slot there is never a second resident to co-load, so the
+    memory-aware branch (look-ahead guard, evict-to-fit, marginal shortfall,
+    evict-all-for-unknown) must not run. A new model change simply evicts the
+    sole resident and loads the new one solo — even when the incoming model's
+    measured footprint would not fit (there is nothing to fit *alongside*).
+
+    Discriminator: with the memory-aware path active, a measured resident whose
+    freed ceiling (free 4000 + 5000 = 9000) is below the need (10000) is refused
+    by the look-ahead guard and the resident is preserved. With the mechanism
+    disabled for a single slot, the same scenario performs the swap.
+    """
+    mgr = _manager(tmp_path, max_loaded=1, marginal=0)   # vram enabled, single slot
+    artifact = _artifact(tmp_path)
+    _resident_footprint(mgr, "a.gguf", gpus_mb={"GPU-aaaa": 5000}, ram_mb=0)
+    gpus = [_gpu(free=4000)]
+    mgr.gpus = lambda: gpus
+    mgr.system_ram = lambda: {"free_mb": 80000}
+    cfg = ModelConfig.default_for(artifact)
+    _set_need(mgr, cfg, artifact, gpus, {"GPU-aaaa": 10000}, 0)  # would not fit even solo
+
+    await _admit(mgr, cfg, artifact)   # must NOT raise: the mechanism is disabled
+
+    assert mgr.loaded == {}            # the sole resident was swapped out
+    assert mgr._occupancy_reservations == {}   # no memory-aware reservation recorded
+
 
 
 # ---------------------------------------------------------------------------
@@ -703,9 +739,10 @@ async def test_unknown_does_not_evict_pinned_but_still_admits_under_cap(tmp_path
 
 
 async def test_unknown_refuses_when_cap_full_of_non_evictable(tmp_path):
-    mgr = _manager(tmp_path, max_loaded=1, unknown="evict_all")
+    mgr = _manager(tmp_path, max_loaded=2, unknown="evict_all")
     artifact = _artifact(tmp_path)
     _resident(mgr, "pinned.gguf", pinned=True)
+    _resident(mgr, "pinned2.gguf", pinned=True)
     gpus = [_gpu(free=20000)]
     mgr.gpus = lambda: gpus
     mgr.system_ram = lambda: {"free_mb": 80000}
@@ -714,7 +751,7 @@ async def test_unknown_refuses_when_cap_full_of_non_evictable(tmp_path):
     with pytest.raises(RuntimeError, match="unmeasured model"):
         await _admit(mgr, cfg, artifact)
 
-    assert list(mgr.loaded) == ["pinned.gguf"]
+    assert set(mgr.loaded) == {"pinned.gguf", "pinned2.gguf"}
 
 
 async def test_unknown_refuse_policy(tmp_path):
