@@ -32,7 +32,7 @@ import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import (Any, Callable, Dict, Iterator, List, Optional, Set, Tuple)
 
 import httpx
 import psutil
@@ -2602,20 +2602,28 @@ class ModelManager:
         log.error(f"Timed out waiting for llama-server on port {port} after {timeout}s")
         return False
 
+    def _evictable_residents(
+            self, target_model_id: str) -> Iterator[Tuple[str, LoadedModel]]:
+        """Yield residents that may be evicted to make room for ``target_model_id``.
+
+        Single source of truth for the candidate predicate: LRU eviction and the
+        memory-aware admission look-ahead must agree on exactly which models are
+        evictable. A model is a candidate only when it is not the target, not pinned, has
+        no active requests, and is not mid-load (an incomplete task in ``_loading_tasks``
+        — evicting one causes a load/evict ping-pong cascade). Caller must hold
+        ``self._lock``.
+        """
+        for mid, lm in self.loaded.items():
+            if mid == target_model_id:
+                continue
+            if lm.config.pinned or lm.active_requests != 0 or self._is_loading(mid):
+                continue
+            yield mid, lm
+
     def _pick_lru_eviction_candidate(
             self, target_model_id: str) -> Optional[Tuple[str, LoadedModel]]:
-        """Return the LRU evictable resident, or None (caller must hold self._lock).
-
-        A model is a candidate only when it is not the target, not pinned, has no active
-        requests, and is not mid-load (an incomplete task in ``_loading_tasks`` — evicting
-        one causes a load/evict ping-pong cascade).
-        """
-        candidates = [
-            (mid, lm) for mid, lm in self.loaded.items()
-            if mid != target_model_id and not lm.config.pinned
-            and lm.active_requests == 0
-            and not self._is_loading(mid)
-        ]
+        """Return the LRU evictable resident, or None (caller must hold self._lock)."""
+        candidates = list(self._evictable_residents(target_model_id))
         if not candidates:
             return None
         candidates.sort(key=lambda item: item[1].last_used)
@@ -2769,6 +2777,74 @@ class ModelManager:
             parts.append(f"{label}: {mb}MB")
         return "{" + ", ".join(parts) + "}"
 
+    def _refuse_if_eviction_cannot_fit(self, model_id: str, need: Dict[str, Any],
+                                       gpus_list: List[GPUInfo]) -> None:
+        """Refuse a load *without evicting* when no eviction could possibly fit it.
+
+        Evicting a working resident only helps if, once it is gone, the incoming model's
+        measured footprint actually fits. When even freeing *every* evictable resident's
+        measured memory still leaves ``need`` short by more than the marginal tolerance,
+        the eviction loop would destroy a working model and then refuse anyway — leaving
+        zero residents and a reload that then fails ("no evictable model is available: no
+        other residents"). Refuse up front instead.
+
+        The freed-memory ceiling is trustworthy only when every evictable candidate
+        carries a measured profile; an unmeasured one may free more than we can see, so in
+        that case we fall through to the existing evict-and-resample loop, which re-samples
+        live VRAM after each eviction. The guard mirrors the loop's marginal gating exactly
+        (count cap checked here, never in the tolerance helper), so it can never widen the
+        hard cap. Caller must hold ``self._lock``.
+
+        Guarantee: when every evictable resident is measured, this refuses exactly the
+        loads the eviction loop would otherwise destroy-then-refuse; when any candidate is
+        unmeasured it makes no refusal decision at all, leaving the loop's behaviour
+        unchanged. It can never over-evict, never block a co-load, and never widen the cap.
+        """
+        candidates = list(self._evictable_residents(model_id))
+        if not candidates:
+            # Nothing to evict; the loop's no-candidate path already refuses without
+            # destroying anything.
+            return
+
+        freed_gpu: Dict[str, int] = {}
+        freed_ram = 0
+        for _mid, lm in candidates:
+            prof = self._memory_need_for(lm.config, lm.occupancy_key)
+            if prof is None:
+                # Unmeasured victim: cannot bound what freeing it would release.
+                return
+            for gkey, mb in prof["gpus_mb"].items():
+                freed_gpu[gkey] = freed_gpu.get(gkey, 0) + mb
+            freed_ram += prof["ram_mb"]
+
+        avail_gpu, ram_avail = self._memory_capacity(gpus_list)
+        max_avail_gpu = {gkey: avail_gpu.get(gkey, 0) + freed_gpu.get(gkey, 0)
+                         for gkey in set(avail_gpu) | set(freed_gpu)}
+        max_avail_ram = ram_avail + freed_ram
+        short_gpu, short_ram = self._memory_shortfall(need, max_avail_gpu, max_avail_ram)
+        if not (short_gpu or short_ram):
+            # Eviction can free enough for a full fit; let the loop evict the few it needs.
+            return
+
+        # A remaining shortfall is survivable only if the loop's marginal path would still
+        # admit once every evictable resident is gone — count cap has room and the gap is
+        # within tolerance. Mirrors the loop's gating at the no-candidate branch.
+        residents_left_after_eviction = len(self.loaded) - len(candidates)
+        if (residents_left_after_eviction < self.max_loaded_models
+                and self._marginal_shortfall_allowed(short_gpu, short_ram)):
+            return  # the loop will evict everything and marginal-admit
+
+        raise RuntimeError(
+            f"Cannot load {model_id}: measured need VRAM "
+            f"{self._format_memory_map(need['gpus_mb'], gpus_list)} / "
+            f"RAM {need['ram_mb']}MB exceeds even what evicting every resident could "
+            f"free VRAM {self._format_memory_map(max_avail_gpu, gpus_list)} / RAM "
+            f"{max_avail_ram}MB, short by VRAM "
+            f"{self._format_memory_map(short_gpu, gpus_list)} / RAM {short_ram}MB "
+            f"(models.vram.marginal_shortfall_mb="
+            f"{self.admission_marginal_shortfall_mb}, 0 = strict); refusing without "
+            f"evicting to preserve {', '.join(sorted(mid for mid, _lm in candidates))}")
+
     async def _make_room_for(self, model_id: str, cfg: ModelConfig,
                              artifact: Optional[Path], argv: Optional[List[str]]) -> None:
         """Decide co-load / evict / refuse for a pending load (caller holds ``_lock``).
@@ -2811,6 +2887,11 @@ class ModelManager:
         if need is None:
             await self._make_room_unknown(model_id, context)
             return
+
+        # Look-ahead guard: when every evictable resident is measured, do not destroy one
+        # for a model that would not fit even if every resident were freed. With an
+        # unmeasured resident it defers to the loop below (see the guard's docstring).
+        self._refuse_if_eviction_cannot_fit(model_id, need, gpus_list)
 
         evicted: List[str] = []
         while True:

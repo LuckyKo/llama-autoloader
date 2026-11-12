@@ -92,6 +92,23 @@ def _set_need(mgr, cfg, artifact, gpus, gpus_mb, ram_mb):
     return key
 
 
+def _resident_footprint(mgr, mid, *, gpus_mb, ram_mb=0, **kw):
+    """A resident that carries a *measured* occupancy profile.
+
+    Plain ``_resident`` leaves the model unmeasured (its footprint is unknown to
+    admission). The look-ahead guard can only bound how much memory freeing a victim
+    would release when that victim's footprint is known, so any eviction test that must
+    exercise the guard has to give the resident a profile. ``_memory_need_for`` looks the
+    footprint up by ``lm.occupancy_key``, so setting both the key and the profile entry
+    models a model that has already been admitted and measured.
+    """
+    cfg, lm = _resident(mgr, mid, **kw)
+    key = f"profile:{mid}"
+    lm.occupancy_key = key
+    cfg.occupancy_profiles[key] = {"gpus_mb": gpus_mb, "ram_mb": ram_mb}
+    return cfg, lm
+
+
 async def _admit(mgr, cfg, artifact):
     async with mgr._lock:
         await mgr._make_room_for("target.gguf", cfg, artifact, _argv(artifact))
@@ -493,6 +510,161 @@ def test_config_rejects_invalid_marginal_shortfall(tmp_path):
         cfg = build_cfg(tmp_path, vram={"marginal_shortfall_mb": bad})
         with pytest.raises(ValueError, match="marginal_shortfall_mb"):
             server.ModelManager.validate_config(cfg)
+
+
+# ---------------------------------------------------------------------------
+# Look-ahead guard: never evict when eviction cannot possibly make room
+# ---------------------------------------------------------------------------
+
+async def test_refuses_without_evicting_when_freeing_everything_still_does_not_fit(
+        tmp_path):
+    """Destructive no-op guard: a working resident must survive a futile eviction.
+
+    The target's measured need exceeds what is free even after freeing *every*
+    evictable resident (gap > marginal tolerance). Before the look-ahead guard the
+    eviction loop destroyed the only resident, then refused anyway, leaving zero
+    residents. The fix refuses up front: the resident is never touched.
+    """
+    mgr = _manager(tmp_path, max_loaded=3, marginal=0)
+    artifact = _artifact(tmp_path)
+    _resident_footprint(mgr, "a.gguf", gpus_mb={"GPU-aaaa": 5000}, ram_mb=0)
+    gpus = [_gpu(free=4000)]
+    mgr.gpus = lambda: gpus
+    mgr.system_ram = lambda: {"free_mb": 80000}
+    cfg = ModelConfig.default_for(artifact)
+    # Free 4000, resident would free at most 5000 => ceiling 9000 < need 10000.
+    _set_need(mgr, cfg, artifact, gpus, {"GPU-aaaa": 10000}, 0)
+
+    # Spy on eviction so we can prove the loop never even tries to evict.
+    evicted = []
+    real_unload = mgr._unload_unlocked
+
+    async def spy(mid, client_requested=False):
+        evicted.append(mid)
+        return await real_unload(mid, client_requested)
+
+    mgr._unload_unlocked = spy
+
+    with pytest.raises(RuntimeError, match="Cannot load"):
+        await _admit(mgr, cfg, artifact)
+
+    assert evicted == []                         # eviction never attempted
+    assert list(mgr.loaded) == ["a.gguf"]        # working resident preserved
+    assert mgr._occupancy_reservations == {}
+
+
+async def test_look_ahead_lets_eviction_proceed_when_the_target_will_fit(tmp_path):
+    """Regression: when freeing the victim IS enough, the guard must not block it."""
+    mgr = _manager(tmp_path, max_loaded=3, marginal=0)
+    artifact = _artifact(tmp_path)
+    _resident_footprint(mgr, "a.gguf", gpus_mb={"GPU-aaaa": 5000}, ram_mb=0)
+    gpus = [_gpu(free=4000)]
+    free_after = [_gpu(free=10000)]
+    calls = {"n": 0}
+
+    def gpus_fn():
+        calls["n"] += 1
+        return gpus if calls["n"] == 1 else free_after
+
+    mgr.gpus = gpus_fn
+    mgr.system_ram = lambda: {"free_mb": 80000}
+    cfg = ModelConfig.default_for(artifact)
+    # Ceiling = 4000 + 5000 = 9000 >= need 9000 -> eviction can make it fit.
+    _set_need(mgr, cfg, artifact, gpus, {"GPU-aaaa": 9000}, 0)
+
+    await _admit(mgr, cfg, artifact)
+
+    assert mgr.loaded == {}                      # victim evicted, guard allowed it
+    assert mgr._occupancy_reservations["target.gguf"]["gpus_mb"] == {"GPU-aaaa": 9000}
+
+
+async def test_look_ahead_allows_eviction_when_target_fits_within_tolerance(tmp_path):
+    """A hair-thin post-eviction gap must still reach the marginal-admit path."""
+    mgr = _manager(tmp_path, max_loaded=3, marginal=64)
+    artifact = _artifact(tmp_path)
+    _resident_footprint(mgr, "a.gguf", gpus_mb={"GPU-aaaa": 5000}, ram_mb=0)
+    gpus = [_gpu(free=4000)]
+    # After eviction VRAM is 9000, 50MB under the 9050 need -> within the 64MB tolerance.
+    free_after = [_gpu(free=9000)]
+    calls = {"n": 0}
+
+    def gpus_fn():
+        calls["n"] += 1
+        return gpus if calls["n"] == 1 else free_after
+
+    mgr.gpus = gpus_fn
+    mgr.system_ram = lambda: {"free_mb": 80000}
+    cfg = ModelConfig.default_for(artifact)
+    _set_need(mgr, cfg, artifact, gpus, {"GPU-aaaa": 9050}, 0)
+
+    await _admit(mgr, cfg, artifact)
+
+    assert mgr.loaded == {}                      # everything evicted, marginal admit
+    assert mgr._occupancy_reservations["target.gguf"]["gpus_mb"] == {"GPU-aaaa": 9050}
+
+
+async def test_look_ahead_defers_to_loop_when_a_candidate_is_unmeasured(tmp_path):
+    """An unmeasured resident's footprint is unknown, so the guard must not guess.
+
+    If the guard treated an unmeasured victim as freeing 0MB it would falsely conclude the
+    target cannot fit and refuse — the same destructive mistake in reverse (blocking a load
+    the loop's live re-sample would have admitted). Instead the guard falls through and the
+    loop evicts and re-samples as before.
+    """
+    mgr = _manager(tmp_path, max_loaded=3, marginal=0)
+    artifact = _artifact(tmp_path)
+    _resident(mgr, "a.gguf")                     # unmeasured resident
+    gpus = [_gpu(free=4000)]
+    free_after = [_gpu(free=10000)]              # the loop learns the real freed VRAM
+    calls = {"n": 0}
+
+    def gpus_fn():
+        calls["n"] += 1
+        return gpus if calls["n"] == 1 else free_after
+
+    mgr.gpus = gpus_fn
+    mgr.system_ram = lambda: {"free_mb": 80000}
+    cfg = ModelConfig.default_for(artifact)
+    _set_need(mgr, cfg, artifact, gpus, {"GPU-aaaa": 9000}, 0)
+
+    await _admit(mgr, cfg, artifact)             # guard defers; loop evicts + admits
+
+    assert mgr.loaded == {}                      # victim evicted by the loop, not refused
+    assert mgr._occupancy_reservations["target.gguf"]["gpus_mb"] == {"GPU-aaaa": 9000}
+
+
+async def test_look_ahead_refuses_without_evicting_when_cap_blocks_marginal(tmp_path):
+    """The cap-blocked marginal branch is still destructive if we evict first.
+
+    Non-evictable residents already fill the count cap, so even after evicting the measured
+    candidate there is no room to marginal-admit. The loop would destroy the candidate and
+    then refuse; the guard refuses without touching it.
+    """
+    mgr = _manager(tmp_path, max_loaded=1, marginal=64)
+    artifact = _artifact(tmp_path)
+    _resident(mgr, "pinned.gguf", pinned=True)   # fills the cap, never evictable
+    _resident_footprint(mgr, "a.gguf", gpus_mb={"GPU-aaaa": 5000}, ram_mb=0)
+    gpus = [_gpu(free=4000)]                     # freeing a.gguf => ceiling 9000
+    mgr.gpus = lambda: gpus
+    mgr.system_ram = lambda: {"free_mb": 80000}
+    cfg = ModelConfig.default_for(artifact)
+    _set_need(mgr, cfg, artifact, gpus, {"GPU-aaaa": 10000}, 0)  # 1000 over, > 64MB tol
+
+    evicted = []
+    real_unload = mgr._unload_unlocked
+
+    async def spy(mid, client_requested=False):
+        evicted.append(mid)
+        return await real_unload(mid, client_requested)
+
+    mgr._unload_unlocked = spy
+
+    with pytest.raises(RuntimeError, match="Cannot load"):
+        await _admit(mgr, cfg, artifact)
+
+    assert evicted == []                         # never tried to evict the measured one
+    assert set(mgr.loaded) == {"pinned.gguf", "a.gguf"}
+    assert mgr._occupancy_reservations == {}
 
 
 # ---------------------------------------------------------------------------
