@@ -18,6 +18,7 @@ Covers (plan §4):
 from __future__ import annotations
 
 import logging
+import re
 import socket
 import subprocess
 import sys
@@ -179,6 +180,17 @@ class TestStartupHappyPath:
         r = client.get("/static/styles.css")
         assert r.status_code == 200
         assert len(r.content) > 0
+        css = r.text
+        # Regression guard: the WebUI must not animate forever or blur the sticky
+        # header. Either one keeps the browser producing composited frames while the
+        # tab is focused, and that GPU work steals time from llama-server on the same
+        # card (observed as a ~10-20% generation slowdown). The modal overlay may
+        # still use backdrop-filter: it is transient and only visible when opened.
+        # Strip comments first so the prose explaining the rule cannot trip it.
+        decls = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        assert re.search(r"animation\s*:[^;]*\binfinite\b", decls) is None
+        header_block = decls.split("header {", 1)[1].split("}", 1)[0]
+        assert "backdrop-filter" not in header_block
 
     def test_models_populated_from_gguf_bytes(self, client):
         """Proves scan + GGUF metadata read end-to-end: gguf_name and max_ctx_size

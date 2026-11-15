@@ -73,6 +73,17 @@ function esc(str) {
   return div.innerHTML;
 }
 
+// Only touch the DOM when a value actually changed. The status WebSocket pushes every
+// 2 s; blindly reassigning textContent/innerHTML marks the whole subtree dirty and makes
+// the browser style, lay out and paint it on every tick even when nothing changed.
+function setTextIfChanged(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function setHTMLIfChanged(el, html) {
+  if (el && el.innerHTML !== html) el.innerHTML = html;
+}
+
 function showToast(msg, type = 'info') {
   const container = $('toast-container');
   const toast = document.createElement('div');
@@ -206,34 +217,56 @@ function statusBadge(loaded, ready) {
 function renderGPUs(gpus) {
   const grid = $('gpu-grid');
   if (!gpus || gpus.length === 0) {
-    grid.innerHTML = '<div class="empty">No NVIDIA GPUs detected (nvidia-smi missing). CPU-only mode.</div>';
+    if (grid.dataset.mode !== 'empty') {
+      grid.innerHTML = '<div class="empty">No NVIDIA GPUs detected (nvidia-smi missing). CPU-only mode.</div>';
+      grid.dataset.mode = 'empty';
+      grid.dataset.sig = '';
+    }
     return;
   }
-  grid.innerHTML = gpus.map(g => {
-    const pct = g.total_mb ? (g.used_mb / g.total_mb * 100) : 0;
-    return `
-      <div class="gpu-card">
+  // Rebuild only when the card SET changes; otherwise patch the numbers in place.
+  // Replacing the whole grid every 2 s forces a full style/layout/paint cycle while a
+  // model may be generating on the same GPU.
+  const sig = gpus.map(g => `${g.index}|${g.name}|${g.total_mb}`).join('\n');
+  if (grid.dataset.mode !== 'gpus' || grid.dataset.sig !== sig) {
+    grid.innerHTML = gpus.map(g => `
+      <div class="gpu-card" data-gpu-index="${g.index}">
         <div class="name"><span>${esc(g.name)}</span><span class="idx">GPU ${g.index}</span></div>
-        <div class="bar"><div style="width:${pct.toFixed(1)}%"></div></div>
+        <div class="bar"><div></div></div>
         <div class="gpu-stats">
-          <span>${fmtBytes(g.used_mb)} / ${fmtBytes(g.total_mb)}</span>
-          <span>util ${g.utilization_pct.toFixed(0)}%</span>
+          <span data-role="used"></span>
+          <span data-role="util"></span>
         </div>
-      </div>`;
-  }).join('');
+      </div>`).join('');
+    grid.dataset.mode = 'gpus';
+    grid.dataset.sig = sig;
+  }
+  gpus.forEach(g => {
+    const card = grid.querySelector(`.gpu-card[data-gpu-index="${g.index}"]`);
+    if (!card) return;
+    const pct = g.total_mb ? (g.used_mb / g.total_mb * 100) : 0;
+    const width = pct.toFixed(1) + '%';
+    const bar = card.querySelector('.bar > div');
+    if (bar && bar.style.width !== width) bar.style.width = width;
+    setTextIfChanged(card.querySelector('[data-role="used"]'),
+      `${fmtBytes(g.used_mb)} / ${fmtBytes(g.total_mb)}`);
+    setTextIfChanged(card.querySelector('[data-role="util"]'),
+      `util ${g.utilization_pct.toFixed(0)}%`);
+  });
 }
 
 function renderRAM(ram) {
   if (!ram) {
     $('ram-bar').style.width = '0%';
-    $('ram-used').textContent = '—';
-    $('ram-total').textContent = '—';
+    setTextIfChanged($('ram-used'), '—');
+    setTextIfChanged($('ram-total'), '—');
     return;
   }
   const pct = ram.pct;
-  $('ram-bar').style.width = pct.toFixed(1) + '%';
-  $('ram-used').textContent = fmtBytes(ram.used_mb) + ' used';
-  $('ram-total').textContent = fmtBytes(ram.total_mb) + ' total';
+  const width = pct.toFixed(1) + '%';
+  if ($('ram-bar').style.width !== width) $('ram-bar').style.width = width;
+  setTextIfChanged($('ram-used'), fmtBytes(ram.used_mb) + ' used');
+  setTextIfChanged($('ram-total'), fmtBytes(ram.total_mb) + ' total');
 }
 
 function getInFlightState(id) {
@@ -467,10 +500,10 @@ function tagsRowHTML(m) {
 function updateLoadedBar() {
   const bar = $('loaded-bar');
   if (!bar) return;
-  if (!modelsCache || modelsCache.length === 0) { bar.textContent = 'Loading…'; return; }
+  if (!modelsCache || modelsCache.length === 0) { setTextIfChanged(bar, 'Loading…'); return; }
   const loaded = modelsCache.filter(m => m.loaded);
-  if (loaded.length === 0) { bar.textContent = 'No model currently loaded.'; return; }
-  bar.textContent = 'Loaded: ' + loaded.map(m => `${m.name || m.id} (port ${m.port || '?'})`).join(' · ');
+  if (loaded.length === 0) { setTextIfChanged(bar, 'No model currently loaded.'); return; }
+  setTextIfChanged(bar, 'Loaded: ' + loaded.map(m => `${m.name || m.id} (port ${m.port || '?'})`).join(' · '));
 }
 function renderTypeChips() {
   const row = $('type-chips');
@@ -495,7 +528,7 @@ function renderTypeChips() {
     parts.push(`<button class="type-chip${typeFilter === t ? ' active' : ''}" data-type="${esc(t)}" style="--type-color:${meta.color}" title="${esc(meta.desc || meta.label)}">`
       + `<span class="dot"></span>${esc(meta.label)}<span class="count">${counts.get(t)}</span></button>`);
   }
-  row.innerHTML = parts.join('');
+  setHTMLIfChanged(row, parts.join(''));
   row.querySelectorAll('.type-chip').forEach(btn => {
     btn.onclick = () => {
       const t = btn.dataset.type;
@@ -562,17 +595,17 @@ function renderCard(m, pm) {
   }
 
   const nameEl = card.querySelector('.model-name');
-  if (nameEl) nameEl.textContent = m.name || m.id;
+  if (nameEl) setTextIfChanged(nameEl, m.name || m.id);
   const metaEl = card.querySelector('.model-meta');
-  if (metaEl) metaEl.innerHTML = metaLine;
+  if (metaEl) setHTMLIfChanged(metaEl, metaLine);
   const tagsRow = card.querySelector('.tags-row');
-  if (tagsRow) tagsRow.innerHTML = tagsRowHTML(m);
+  if (tagsRow) setHTMLIfChanged(tagsRow, tagsRowHTML(m));
   const statusWrap = card.querySelector('.status-wrap');
-  if (statusWrap) statusWrap.innerHTML = statusBadge(m.loaded, m.ready);
+  if (statusWrap) setHTMLIfChanged(statusWrap, statusBadge(m.loaded, m.ready));
   const hintSlot = card.querySelector('.model-hint-slot');
-  if (hintSlot) hintSlot.innerHTML = typeHintHTML(m);
+  if (hintSlot) setHTMLIfChanged(hintSlot, typeHintHTML(m));
   const argsBox = card.querySelector('.args-box');
-  if (argsBox) argsBox.textContent = argsDisplay || '(no extra args)';
+  if (argsBox) setTextIfChanged(argsBox, argsDisplay || '(no extra args)');
 
   const statsDiv = card.querySelector('.model-stats');
   if (statsDiv) {
@@ -585,30 +618,37 @@ function renderCard(m, pm) {
       // Per card, never a single aggregate: the same model can be recorded using one
       // card, a different card, or an autofit split, and co-loading is decided per card.
       const parts = occ ? occupancyGpuParts(occ.profile).filter(x => x.mb > 0) : [];
-      vramEl.innerHTML = parts.length
+      const vramHTML = parts.length
         ? 'VRAM: ' + parts.map(x =>
             `${x.index != null ? 'GPU' + x.index : esc(x.key.slice(0, 8))} <b>≈${fmtOccupancyMb(x.mb)}</b>`
           ).join(' · ')
         : `VRAM: <b>${(occ ? occ.profile.vram_mb : pm.vram_mb) ? '≈' + fmtBytes(occ ? occ.profile.vram_mb : pm.vram_mb) : '—'}</b>`;
+      setHTMLIfChanged(vramEl, vramHTML);
       vramEl.classList.toggle('stat-stored', !!occ && !occ.live);
-      if (occ) vramEl.title = occupancyTooltip(occ);
-      else vramEl.removeAttribute('title');
+      const vramTitle = occ ? occupancyTooltip(occ) : '';
+      if (vramEl.title !== vramTitle) {
+        if (vramTitle) vramEl.title = vramTitle;
+        else vramEl.removeAttribute('title');
+      }
     }
     const ramEl = statsDiv.querySelector('[data-stat="ram"]');
     if (ramEl) {
       const ramMb = occ ? occ.profile.ram_mb : pm.ram_mb;
-      ramEl.innerHTML = `RAM:  <b>${ramMb ? '≈' + fmtBytes(ramMb) : '—'}</b>`;
+      setHTMLIfChanged(ramEl, `RAM:  <b>${ramMb ? '≈' + fmtBytes(ramMb) : '—'}</b>`);
       ramEl.classList.toggle('stat-stored', !!occ && !occ.live);
-      if (occ) ramEl.title = occupancyTooltip(occ);
-      else ramEl.removeAttribute('title');
+      const ramTitle = occ ? occupancyTooltip(occ) : '';
+      if (ramEl.title !== ramTitle) {
+        if (ramTitle) ramEl.title = ramTitle;
+        else ramEl.removeAttribute('title');
+      }
     }
     // Only llama reports ctx; the row is meaningless for a bridge engine, and once
     // removed ctxEl is null on later renders — so the removal is idempotent.
     const ctxEl = statsDiv.querySelector('[data-stat="ctx"]');
     if (m.engine !== 'llama') { if (ctxEl) ctxEl.remove(); }
-    else if (ctxEl) ctxEl.innerHTML = `ctx / max: <b>${m.ctx_size != null ? m.ctx_size : '—'}${m.max_ctx_size ? ' / ' + m.max_ctx_size.toLocaleString() : ''}</b>`;
+    else if (ctxEl) setHTMLIfChanged(ctxEl, `ctx / max: <b>${m.ctx_size != null ? m.ctx_size : '—'}${m.max_ctx_size ? ' / ' + m.max_ctx_size.toLocaleString() : ''}</b>`);
     const uptimeEl = statsDiv.querySelector('[data-stat="uptime"]');
-    if (uptimeEl) uptimeEl.innerHTML = `uptime: <b>${m.loaded && statusCache ? formatUptime(m.id) : '—'}</b>`;
+    if (uptimeEl) setHTMLIfChanged(uptimeEl, `uptime: <b>${m.loaded && statusCache ? formatUptime(m.id) : '—'}</b>`);
   }
 
   updateButtonRow(card, m);
@@ -715,8 +755,8 @@ function renderModels() {
     }
     const meta = typeMeta(t);
     g.section.style.setProperty('--type-color', meta.color);
-    g.descEl.textContent = meta.desc || '';
-    g.countEl.textContent = `${byType.get(t).length}`;
+    setTextIfChanged(g.descEl, meta.desc || '');
+    setTextIfChanged(g.countEl, `${byType.get(t).length}`);
     placeAfter(container, g.section, prevSection);
     prevSection = g.section;
 
@@ -1096,8 +1136,8 @@ async function refreshAll() {
     renderBackendSelectors(st);
     renderGPUs(st.gpus);
     renderRAM(st.ram);
-    $('launcher-addr').textContent = `${st.launcher.host}:${st.launcher.port}`;
-    $('loaded-count').textContent  = `${st.models_loaded}/${st.models_total}`;
+    setTextIfChanged($('launcher-addr'), `${st.launcher.host}:${st.launcher.port}`);
+    setTextIfChanged($('loaded-count'),  `${st.models_loaded}/${st.models_total}`);
     renderModels();
   } catch (e) {
     console.error(e);
@@ -1154,34 +1194,97 @@ async function loadEngineOptions() {
   const problems = engines.filter(en => !en.ready);
   $('ea-error-row').style.display = problems.length ? 'block' : 'none';
   $('ea-error').textContent = problems.map(en => `${en.name}: ${en.error}`).join(' · ');
+  loadArtifactOptions(sel.value);
+}
+
+// Populate the artifact picker for ``engine`` and toggle it against the manual
+// config-path fallback. An engine without artifacts_dir/artifact_ext returns [] (the
+// picker is hidden and the config input re-enabled). A fetch failure degrades to the
+// manual path too, so the modal is always usable.
+async function loadArtifactOptions(engine) {
+  const row = $('ea-artifact-row');
+  const sel = $('ea-artifact');
+  const cfgInput = $('ea-config');
+  const hint = $('ea-config-hint');
+  if (!engine) {
+    row.style.display = 'none';
+    cfgInput.disabled = false;
+    hint.style.display = 'none';
+    return;
+  }
+  let arts = [];
+  try {
+    arts = await apiJSON(`/v1/engines/${encodeURIComponent(engine)}/artifacts`) || [];
+  } catch (e) {
+    arts = [];
+  }
+  if (!arts.length) {
+    row.style.display = 'none';
+    sel.innerHTML = '';
+    cfgInput.disabled = false;
+    hint.style.display = 'none';
+    return;
+  }
+  sel.innerHTML = arts.map(a =>
+    `<option value="${esc(a.path)}">${esc(a.path)}${a.has_sidecar ? ' — sidecar exists' : ' — new sidecar'}</option>`
+  ).join('');
+  row.style.display = 'block';
+  cfgInput.value = '';
+  cfgInput.disabled = true;   // sidecar is auto-created next to the artifact
+  hint.textContent = 'Disabled — a sidecar is auto-created next to the selected artifact.';
+  hint.style.display = 'block';
 }
 
 $('btn-add-engine').onclick = () => {
   $('ea-config').value = '';
+  $('ea-config').disabled = false;
+  $('ea-config-hint').style.display = 'none';
+  $('ea-artifact-row').style.display = 'none';
+  $('ea-artifact').innerHTML = '';
   $('ea-name').value = '';
+  $('ea-tags').value = '';
+  $('ea-extra-args').value = '';
+  $('ea-min-vram').value = '0';
   $('engine-add-overlay').classList.add('active');
   loadEngineOptions();
 };
+
+// Re-fetch the artifact list whenever the engine changes: the picker is per-engine.
+$('ea-engine').onchange = () => loadArtifactOptions($('ea-engine').value);
 
 $('ea-cancel').onclick = () => $('engine-add-overlay').classList.remove('active');
 
 $('ea-add').onclick = async () => {
   const engine = $('ea-engine').value;
-  const cfgPath = $('ea-config').value.trim();
   if (!engine) {
     showToast('Pick an engine first', 'error');
     return;
   }
-  if (!cfgPath) {
-    showToast('Engine config path is required', 'error');
+  const cfgPath = $('ea-config').value.trim();
+  const artifact = $('ea-artifact').value;
+  const pickerActive = $('ea-artifact-row').style.display === 'block' && !!artifact;
+  if (!pickerActive && !cfgPath) {
+    showToast('Pick an artifact, or enter an engine config path', 'error');
     return;
   }
+  const tags = $('ea-tags').value.split(',').map(t => t.trim()).filter(Boolean);
+  const rawExtra = $('ea-extra-args').value.trim();
+  const extraArgs = rawExtra ? rawExtra.split(/\s+/) : [];
+  const minVram = parseInt($('ea-min-vram').value, 10) || 0;
+  const body = { engine };
+  if (pickerActive) body.artifact = artifact;
+  else body.engine_config = cfgPath;
+  const name = $('ea-name').value.trim();
+  if (name) body.name = name;
+  if (tags.length) body.tags = tags;
+  if (extraArgs.length) body.extra_args = extraArgs;
+  if (minVram > 0) body.min_free_vram_mib = minVram;
   const btn = $('ea-add');
   btn.disabled = true;
   try {
     const res = await apiJSON('/v1/models/engine', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({engine, engine_config: cfgPath, name: $('ea-name').value.trim() || undefined})
+      body: JSON.stringify(body)
     });
     $('engine-add-overlay').classList.remove('active');
     showToast(`Added ${engine} card ${res.id}`, 'success');
@@ -1190,8 +1293,8 @@ $('ea-add').onclick = async () => {
     await loadEngines();
     await refreshAll();
   } catch (e) {
-    // 400 (unknown/misconfigured engine, invalid config) / 409 (id collision) surface
-    // here via e.message
+    // 400 (unknown/misconfigured engine, missing/invalid source, exactly-one) /
+    // 409 (id or name collision, card key points at a different config) surface via e.message
     showToast('Add failed: ' + e.message, 'error');
   } finally {
     btn.disabled = false;
@@ -1237,7 +1340,7 @@ function wsLoop() {
         statusCache = st;
         renderGPUs(st.gpus);
         renderRAM(st.ram);
-        $('loaded-count').textContent = `${st.models_loaded}/${st.models_total}`;
+        setTextIfChanged($('loaded-count'), `${st.models_loaded}/${st.models_total}`);
 
         if (Array.isArray(st.uptime_models)) {
           const umMap = new Map(st.uptime_models.map(um => [um.id, um]));

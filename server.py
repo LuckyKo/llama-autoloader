@@ -1044,6 +1044,59 @@ def _normalize_engines(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
+# Engine-config sidecar discovery (artifact picker)
+# --------------------------------------------------------------------------
+class SidecarCollision(Exception):
+    """Raised when a derived sidecar path is already owned by a different artifact.
+
+    ``ModelManager.write_engine_config`` signals this instead of overwriting; the
+    ``add_engine_card_ep`` handler converts it to a 409. Carries the offending path.
+    """
+    def __init__(self, path: Path):
+        self.path = path
+        super().__init__(str(path))
+
+
+def _normalize_artifact_ref(ref: str) -> str:
+    """Separator- and case-insensitive key for comparing an artifact path.
+
+    A sidecar's ``config_key`` value (possibly hand-edited) and a path produced by
+    ``os.walk`` come from different sources; on Windows they differ by backslash vs
+    forward slash and by case. Folding both to a forward-slash lowercase string lets
+    sidecar detection match however the path was written.
+    """
+    return ref.strip().replace("\\", "/").casefold()
+
+
+def _content_matched_sidecar(artifact: Path, config_key: str) -> Optional[Path]:
+    """Find an engine-config sidecar that already points at ``artifact``.
+
+    Sidecar filenames are arbitrary — the authoritative link to an artifact is the
+    ``config_key`` field INSIDE the sidecar JSON, not its name. Scan ``*.json`` in
+    the artifact's own directory and return the first whose ``config_key`` resolves
+    (case/separator-insensitively) to ``artifact``; skip hidden files and
+    ``*.shared-settings.json``. Returns None when no sidecar references it. Single
+    source of truth behind both the picker listing and the auto-sidecar writer.
+    """
+    target = _normalize_artifact_ref(str(artifact))
+    if not target:
+        return None
+    for p in sorted(artifact.parent.glob("*.json")):
+        if p.name.startswith(".") or p.name.endswith(".shared-settings.json"):
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        ref = data.get(config_key)
+        if ref and _normalize_artifact_ref(str(ref)) == target:
+            return p
+    return None
+
+
+# --------------------------------------------------------------------------
 # Engine process-tree teardown (BUG_0012)
 # --------------------------------------------------------------------------
 # Helpers for the tree-complete verification in ModelManager._kill_proc. They are
@@ -1842,6 +1895,83 @@ class ModelManager:
         """Card directory for an engine: its own ``cards_dir`` override, else the shared dir."""
         spec = self.engines.get(engine_name) or {}
         return Path(spec.get("cards_dir") or self.cards_dir)
+
+    def write_engine_config(self, artifact_path: Path, name: str, engine: str) -> Path:
+        """Create or reuse the engine-config sidecar next to ``artifact_path``.
+
+        Returns the sidecar path the bridge card should point at. Never clobbers:
+        when a content-matched sidecar already references this artifact it is reused
+        verbatim (extra keys preserved, mirroring ``_write_bridge_name_to_config``).
+        Otherwise a minimal ``{config_key: <absolute artifact>, model_name: <name>}``
+        sidecar is written atomically as ``<artifact-stem>.json`` beside the artifact.
+        The stored artifact path is absolute so engines without a ``cwd`` (NInfer)
+        resolve it unambiguously at launch. Raises :class:`SidecarCollision` if a file
+        already sits at ``<artifact-stem>.json``: since sidecar filenames are arbitrary,
+        that file belongs to a different artifact (or is unreadable) and overwriting it
+        would be silent data loss. The caller turns that into a 409.
+        """
+        artifact_path = Path(artifact_path).resolve()
+        spec = self.engines.get(engine) or {}
+        config_key = spec.get("config_key", "exe")
+        existing = _content_matched_sidecar(artifact_path, config_key)
+        if existing is not None:
+            return existing
+        sidecar = artifact_path.with_suffix(".json")
+        # Sidecar filenames are arbitrary, so a sidecar for a DIFFERENT artifact may
+        # already occupy the derived `<stem>.json` slot. `_content_matched_sidecar`
+        # returned None above (nothing references THIS artifact), so if a file sits at
+        # the derived path it belongs to a foreign artifact (or is unreadable) —
+        # overwriting it would be silent data loss. Signal the collision instead.
+        if sidecar.is_file():
+            raise SidecarCollision(sidecar)
+        payload = {config_key: str(artifact_path), "model_name": name}
+        _atomic_write_text(sidecar, json.dumps(payload, indent=2, ensure_ascii=False))
+        return sidecar
+
+    def _scan_engine_artifacts(self, engine_name: str) -> List[Dict[str, Any]]:
+        """Recursively list candidate engine artifacts under ``artifacts_dir``.
+
+        A candidate is a file ending in ``artifact_ext`` (case-insensitive), excluding
+        hidden files, ``__pycache__`` subtrees, and ``*.json`` (a sidecar is not an
+        artifact). ``has_sidecar``/``sidecar_path`` are resolved BY CONTENT: a sidecar's
+        link to the artifact is its ``config_key`` field, not its filename, so an
+        arbitrarily-named existing sidecar is recognised and the picker can hint one is
+        already present. Returns [] when the engine has no ``artifacts_dir``/
+        ``artifact_ext`` — the WebUI then falls back to the manual config-path input.
+        """
+        spec = self.engines.get(engine_name) or {}
+        art_dir = spec.get("artifacts_dir")
+        art_ext = spec.get("artifact_ext")
+        if not art_dir or not art_ext:
+            return []
+        root = Path(art_dir)
+        if not root.is_dir():
+            return []
+        config_key = spec.get("config_key", "exe")
+        ext = art_ext.lower()
+        out: List[Dict[str, Any]] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            # Do not descend into hidden directories or bytecode caches.
+            dirnames[:] = [d for d in dirnames
+                           if not d.startswith(".") and d != "__pycache__"]
+            for fn in sorted(filenames):
+                if fn.startswith(".") or fn.endswith(".json"):
+                    continue
+                if not fn.lower().endswith(ext):
+                    continue
+                p = Path(dirpath) / fn
+                sidecar = _content_matched_sidecar(p, config_key)
+                try:
+                    size = p.stat().st_size
+                except OSError:
+                    size = 0
+                out.append({
+                    "path": str(p),
+                    "size": size,
+                    "has_sidecar": sidecar is not None,
+                    "sidecar_path": str(sidecar) if sidecar else "",
+                })
+        return out
 
     def _make_engine_config(self, cfg_path: Path, engine_name: str,
                             card_path: Optional[Path]) -> Optional[ModelConfig]:
@@ -5763,8 +5893,22 @@ class ModelConfigUpdate(BaseModel):
 
 class EngineCardCreate(BaseModel):
     engine: str
-    engine_config: str
+    # Exactly one of ``engine_config`` (path to an existing sidecar) or ``artifact``
+    # (the artifact itself; the handler auto-creates a sidecar next to it) must be
+    # supplied — enforced as a 400 in add_engine_card_ep. Both are Optional so an
+    # artifact-only body does not trip a pydantic 422.
+    engine_config: Optional[str] = None
+    artifact: Optional[str] = None
     name: Optional[str] = None
+    # One-shot overlay fields, copied onto the card before it is saved; None leaves
+    # the config-derived default in place. ``name`` is BOTH the display name and the
+    # sidecar's model_name, so there is deliberately no separate model_name field.
+    description: Optional[str] = None
+    tags: Optional[List[str]] = None
+    extra_args: Optional[List[str]] = None
+    min_free_vram_mib: Optional[int] = None
+    pinned: Optional[bool] = None
+    default: Optional[bool] = None
 
 class StrataCardCreate(BaseModel):
     """DEPRECATED body schema for POST /v1/models/strata. Use EngineCardCreate."""
@@ -6286,12 +6430,17 @@ async def toggle_vision_ep(model_id: str):
 async def add_engine_card_ep(body: EngineCardCreate):
     """Register a bridge card for any configured engine.
 
-    Resolves the engine (400 unknown/misconfigured), validates the engine config
-    (is_file + parses to dict + has the engine's ``config_key``), writes
-    ``engine_cards/<config-stem>.json`` (self-describing via ``engine`` + ``engine_config``;
-    keyed by the config file, NOT the derived id) and registers the card under an id
-    derived from its name (model_name, spaces→dashes, falling back to the config stem).
-    400 on invalid config, 409 on id collision.
+    Exactly one of ``body.engine_config`` (an existing sidecar path) or
+    ``body.artifact`` (the artifact itself) must be supplied, else 400. In the
+    artifact case the engine-config sidecar is created next to the artifact (or
+    reused if a content-matched one already exists) before the card is written.
+    Resolves the engine (400 unknown/misconfigured), validates the sidecar (is_file +
+    parses to dict + has the engine's ``config_key``), writes
+    ``engine_cards/<config-stem>.json`` — keyed by the RESOLVED sidecar, not the
+    derived id (self-describing via ``engine`` + ``engine_config``) — and registers
+    the card under an id derived from its name (model_name, spaces→dashes, falling
+    back to the sidecar stem). 400 on invalid config, 409 on id/name collision or a
+    card key already pointing at a different engine config.
 
     NOTE: assumes a single-instance server. The lock is deliberately split (card-file
     write outside the lock, registration inside) to avoid holding it during disk I/O; a
@@ -6305,15 +6454,52 @@ async def add_engine_card_ep(body: EngineCardCreate):
         raise HTTPException(400, f"Engine '{body.engine}' is misconfigured: {spec['_errors']}")
     if not spec.get("enabled"):
         raise HTTPException(400, f"Engine '{body.engine}' is disabled in config.yaml")
-    cfg_path = Path(body.engine_config)
+    # Exactly one of ``engine_config`` (an existing sidecar path) or ``artifact``
+    # (the artifact itself) must be supplied. Both are Optional in the schema so an
+    # artifact-only body does not trip a pydantic 422; this guard is the 400.
+    if bool(body.artifact) == bool(body.engine_config):
+        raise HTTPException(
+            400, "exactly one of 'artifact' or 'engine_config' must be supplied")
+    if body.artifact:
+        art_path = Path(body.artifact)
+        if not art_path.is_file():
+            raise HTTPException(
+                400, f"artifact not found or is not a file: {body.artifact}")
+        # Create (or reuse) the sidecar next to the artifact. cfg_path below — and so
+        # config_stem and the card key — therefore key off the RESOLVED sidecar, not
+        # the artifact basename.
+        try:
+            cfg_path = await asyncio.to_thread(
+                manager.write_engine_config, art_path,
+                body.name or art_path.stem, body.engine)
+        except SidecarCollision as exc:
+            raise HTTPException(
+                409, f"a sidecar at {exc.path} already belongs to a different artifact")
+    else:
+        cfg_path = Path(body.engine_config)
     cfg = await asyncio.to_thread(manager._make_engine_config, cfg_path, body.engine, None)
     if cfg is None:
-        raise HTTPException(400, f"not a valid {body.engine} engine config: {body.engine_config}")
+        raise HTTPException(400, f"not a valid {body.engine} engine config: {cfg_path}")
     config_stem = cfg_path.stem  # overlay card key = config stem (same key the read/write/delete paths use)
     if not config_stem:
         raise HTTPException(400, "engine_config must have a non-empty file stem (card key)")
+    # Copy every one-shot overlay field the form supplies onto the card BEFORE saving,
+    # mirroring the cfg.name override. A None field was never edited, so it must not
+    # overwrite the config-derived default with a hardcoded one.
     if body.name:
         cfg.name = body.name
+    if body.description is not None:
+        cfg.description = body.description
+    if body.tags is not None:
+        cfg.tags = body.tags
+    if body.extra_args is not None:
+        cfg.extra_args = body.extra_args
+    if body.min_free_vram_mib is not None:
+        cfg.min_free_vram_mib = body.min_free_vram_mib
+    if body.pinned is not None:
+        cfg.pinned = body.pinned
+    if body.default is not None:
+        cfg.default = body.default
     # Registry id is derived from the card's name (model_name, spaces→dashes), falling
     # back to the config stem — the same rule as the scan/register paths. The on-disk card
     # file stays keyed by the CONFIG STEM (the overlay read path), independent of the id.
@@ -6326,12 +6512,32 @@ async def add_engine_card_ep(body: EngineCardCreate):
             if other_cfg.name and other_cfg.name.lower() == target_name:
                 raise HTTPException(
                     409, f"Model name '{body.name}' is already used by '{other_mid}'")
+    cards_dir = manager._cards_dir_for(body.engine)
+    card_file = cards_dir / f"{config_stem}.json"
+    # The card file is keyed by the resolved sidecar stem and shared across engines, so
+    # a DIFFERENT artifact can collide onto the same key (e.g. two same-basename
+    # artifacts in different subdirs, or a hand-named sidecar reusing a stem). Refuse to
+    # silently overwrite a card that already points at another engine config; when it is
+    # the SAME sidecar, fall through to the id/name collision guards below.
+    if card_file.is_file():
+        try:
+            existing = json.loads(card_file.read_text(encoding="utf-8-sig"))
+        except Exception:
+            existing = {}
+        existing_ec = existing.get("engine_config") or existing.get("strata_config")
+        # Compare RESOLVED paths so a same-file re-add spelled differently (relative vs
+        # absolute, case, separator, junction) does not produce a spurious 409 — this keeps
+        # the legacy engine_config flow's old "just re-save" behavior while still refusing a
+        # genuinely different engine config on the shared card key.
+        if existing_ec and Path(existing_ec).resolve() != cfg_path.resolve():
+            raise HTTPException(
+                409, f"bridge card '{config_stem}' already points at a different "
+                     f"engine config ({existing_ec}); 'artifact' collides with it")
     async with manager._lock:
         if mid in manager.models:
             raise HTTPException(409, f"Model id '{mid}' already exists")
-    cards_dir = manager._cards_dir_for(body.engine)
     cards_dir.mkdir(parents=True, exist_ok=True)
-    await asyncio.to_thread(cfg.save_engine_card, cards_dir / f"{config_stem}.json")
+    await asyncio.to_thread(cfg.save_engine_card, card_file)
     async with manager._lock:
         manager.models[mid] = cfg
     log.info(f"Added {body.engine} bridge card: {mid} -> {cfg_path}")
@@ -6359,8 +6565,27 @@ async def list_engines():
             "error": error or "",
             "cards_dir": str(manager._cards_dir_for(name)),
             "has_configs_dir": bool(spec.get("configs_dir")),
+            # True when artifacts_dir + artifact_ext are set, so the WebUI offers the
+            # artifact picker instead of requiring a hand-written config path.
+            "has_artifacts": bool(spec.get("artifacts_dir") and spec.get("artifact_ext")),
         })
     return out
+
+@app.get("/v1/engines/{name}/artifacts")
+async def list_engine_artifacts(name: str):
+    """Candidate engine artifacts for the WebUI bridge-card picker.
+
+    Recursively scans the engine's ``artifacts_dir`` for ``artifact_ext`` files (see
+    ``ModelManager._scan_engine_artifacts``), reporting each as
+    ``path``/``size``/``has_sidecar``/``sidecar_path``; ``has_sidecar`` is decided by
+    CONTENT (the sidecar's config_key field), not by filename. An empty list means no
+    picker is configured for this engine, so the UI falls back to the manual
+    engine-config path. 400 on an unknown engine.
+    """
+    if name not in manager.engines:
+        raise HTTPException(400, f"Unknown engine '{name}'. "
+                                 f"Add an engines.{name} section to config.yaml")
+    return await asyncio.to_thread(manager._scan_engine_artifacts, name)
 
 @app.get("/v1/mmproj")
 async def list_projectors():

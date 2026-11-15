@@ -772,15 +772,43 @@ owner. `mmproj_resolved` is separate from `mmproj_file` precisely because an inf
 pairing has to be distinguishable from a deliberate one — otherwise a wrong pairing is
 indistinguishable from a right one.
 
-#### `POST /v1/models/engine`
+#### `GET /v1/engines/{name}/artifacts`
 
-Register a bridge card for any configured engine.
+List artifacts for the engine's WebUI picker — recursive under `engines.<name>.artifacts_dir`,
+filtered by `artifact_ext`; `*.json`, hidden files and `__pycache__` are excluded. Reports
+`path`/`size`/`has_sidecar`/`sidecar_path`, where the sidecar is detected by **content**,
+not filename. An empty list means no picker is configured (the UI uses the manual path).
 
 ```bash
+curl http://127.0.0.1:9124/v1/engines/ninfer/artifacts
+```
+
+#### `POST /v1/models/engine`
+
+Register a bridge card for any configured engine. Supply **exactly one** of
+`engine_config` (an existing sidecar) or `artifact` (the artifact — a sidecar is
+auto-created next to it and the card is keyed off that resolved sidecar). Optional one-shot
+fields: `name`, `description`, `tags`, `extra_args`, `min_free_vram_mib`, `pinned`,
+`default` (`name` doubles as the sidecar's `model_name`).
+
+```bash
+# Manual (existing sidecar path)
 curl -X POST http://127.0.0.1:9124/v1/models/engine \
   -H 'Content-Type: application/json' \
   -d '{"engine":"strata","engine_config":"N:/work/WD/Strata/coder-iq3_xxs.json"}'
+
+# Artifact picker (auto-sidecar; no hand-edited JSON)
+curl -X POST http://127.0.0.1:9124/v1/models/engine \
+  -H 'Content-Type: application/json' \
+  -d '{"engine":"ninfer","artifact":"N:/work/stuff/Beta/NInfer/mymodel.ninfer","name":"My Model","tags":["chat"]}'
 ```
+
+> **Add a bridge card via the WebUI:** open the Engines view and click **Add card**. Pick
+> an engine; if it has an artifacts picker (`artifacts_dir` + `artifact_ext` set in
+> `config.yaml`), choose a `.ninfer` from the **Artifact** list — a sidecar is created next
+> to it on save and the card registers immediately. Engines without a picker fall back to
+> the manual **Engine config** path. Optional Tags / Extra args / Min free VRAM fields are
+> written onto the card in one shot.
 
 #### `POST /v1/models/strata`
 

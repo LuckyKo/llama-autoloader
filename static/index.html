@@ -301,13 +301,33 @@ Example cURL:
            so the reason is visible instead of the option silently vanishing. -->
       <select id="ea-engine"></select>
     </div>
+    <div class="form-row" id="ea-artifact-row" style="display:none;">
+      <label>Artifact</label>
+      <!-- Populated from GET /v1/engines/{engine}/artifacts on engine change; shown
+           only for engines with a picker (artifacts_dir + artifact_ext configured). -->
+      <select id="ea-artifact"></select>
+    </div>
     <div class="form-row">
       <label>Engine config (path to JSON)</label>
       <input id="ea-config" placeholder="e.g. C:\Strata\codivai.json" />
+      <!-- Explains why the manual path is disabled when the artifact picker is active. -->
+      <div id="ea-config-hint" style="color:var(--muted);font-size:11px;display:none;"></div>
     </div>
     <div class="form-row">
       <label>Name (optional)</label>
       <input id="ea-name" />
+    </div>
+    <div class="form-row">
+      <label>Tags (comma-separated, optional)</label>
+      <input id="ea-tags" placeholder="e.g. chat,vision" />
+    </div>
+    <div class="form-row">
+      <label>Extra args (space-separated, optional)</label>
+      <input id="ea-extra-args" placeholder="e.g. --flash-attn --no-torch" />
+    </div>
+    <div class="form-row">
+      <label>Min free VRAM MiB (0 = off)</label>
+      <input id="ea-min-vram" type="number" min="0" step="1" value="0" />
     </div>
     <!-- Mirrors the server's 400 message for the selected engine, so the reason an
          engine is unusable is visible before the user tries to add a card. -->

@@ -47,7 +47,8 @@ engines:
     - '{model_id}'
     - --slot-save-path
     - N:/work/stuff/Beta/llama-autoloader/states
-    configs_dir: N:/work/WD/ninfer-all/ninfer-cards
+    artifact_ext: .ninfer
+    artifacts_dir: N:/work/stuff/Beta/NInfer
     config_key: artifact
     derive_config: false
     enabled: true

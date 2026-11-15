@@ -27,7 +27,12 @@ body { background:
 header {
   display: flex; align-items: center; justify-content: space-between;
   padding: 14px 24px; border-bottom: 1px solid var(--border);
-  background: rgba(20,24,38,0.75); backdrop-filter: blur(12px);
+  /* Opaque, NOT backdrop-filter: blur(). A blur behind a sticky header makes the
+     compositor re-render a full-width backdrop on every produced frame. With the
+     pulsing status dot below (or any CSS animation) that means continuous GPU
+     work while the tab is focused, which steals time from llama-server running on
+     the same GPU and drops generation speed. */
+  background: var(--bg2);
   position: sticky; top: 0; z-index: 10; flex-wrap: wrap; gap: 12px;
 }
 .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 16px; letter-spacing: -0.02em; }
@@ -50,8 +55,7 @@ main { max-width: 1400px; margin: 0 auto; padding: 24px; }
 .gpu-card .name { font-weight: 600; display: flex; justify-content: space-between; }
 .gpu-card .name .idx { color: var(--muted); font-family: var(--mono); }
 .bar { margin-top: 10px; height: 8px; background: var(--bg3); border-radius: 4px; overflow: hidden; }
-.bar > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2));
-             transition: width 0.3s ease; }
+.bar > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
 .gpu-stats { display: flex; justify-content: space-between; margin-top: 8px;
              font-family: var(--mono); font-size: 12px; color: var(--muted); }
 
@@ -77,15 +81,23 @@ main { max-width: 1400px; margin: 0 auto; padding: 24px; }
 .status-loaded { color: var(--green); border-color: rgba(74,222,128,0.4);
                  background: rgba(74,222,128,0.08); }
 .status-loaded::before {
+  /* Static glow on purpose. An infinite CSS animation keeps the browser producing
+     frames (and compositing the page) for as long as the tab is focused, which
+     competes with GPU inference. A "Ready" state has nothing to animate. */
   content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
   background: var(--green); margin-right: 6px; box-shadow: 0 0 8px var(--green);
-  animation: pulse 2s infinite;
 }
 .status-loading { color: var(--amber); border-color: rgba(251,191,36,0.4);
                   background: rgba(251,191,36,0.08); }
 .status-unloaded { color: var(--muted); border-color: var(--border);
                    background: var(--bg3); }
-@keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.3; } 100% { opacity: 1; } }
+/* Respect the OS "reduce motion" setting: no animation, no transition. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
 
 .args-box { background: var(--bg); border: 1px solid var(--border);
             border-radius: 8px; padding: 10px; font-family: var(--mono);

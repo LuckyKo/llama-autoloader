@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 import server
 from server import ModelManager, ModelConfig, _DEFAULT_ARGV
@@ -1211,3 +1212,317 @@ async def test_scan_warns_on_ambiguous_display_name_but_keeps_both(tmp_path, cap
     assert "Dup-Name" in mgr.models and "DUP-NAME" in mgr.models   # both kept
     assert any("ambiguous" in r.message for r in caplog.records)   # observable
     assert not any("collides" in r.message for r in caplog.records)  # no id collision here
+
+
+# ---------------------------------------------------------------------------
+# Artifact picker: scan + content-based sidecar detection + auto-sidecar create
+# ---------------------------------------------------------------------------
+
+def _ninfer_manager(tmp_path, models_dir, artifacts_dir, cards_dir) -> ModelManager:
+    """ModelManager with an ``engines.ninfer`` native-exe entry + the picker keys.
+
+    Mirrors the real ninfer engine (``config_key: artifact``, native argv referencing
+    ``{artifact}``/``{port}``/``{model_id}``) so boot validation does NOT require an
+    interpreter and the engine is 'ready' for the add endpoint. No configs_dir: only the
+    artifacts_dir/artifact_ext picker path is exercised. Nothing is ever launched.
+    """
+    cfg = _make_cfg({
+        "models": {"root_dir": str(models_dir), "save_state_dir": str(models_dir / "states")},
+        "engines": {
+            "ninfer": {
+                "enabled": True,
+                "label": "NInfer",
+                "argv": ["{artifact}", "--port", "{port}", "--model-id", "{model_id}"],
+                "config_key": "artifact",
+                "derive_config": False,
+                "artifact_ext": ".ninfer",
+                "artifacts_dir": str(artifacts_dir),
+                "cards_dir": str(cards_dir),
+                "ready_timeout_seconds": 600,
+            },
+        },
+    })
+    mgr = ModelManager(cfg)
+    mgr.temp_dir = models_dir.parent / "temp"
+    mgr.temp_dir.mkdir(parents=True, exist_ok=True)
+    return mgr
+
+
+def _write_artifact(artifacts_dir: Path, rel: str, body: bytes = b"NINFER") -> Path:
+    """Create a fake ``.ninfer`` artifact (or junk) under ``artifacts_dir``, making dirs."""
+    p = artifacts_dir / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(body)
+    return p
+
+
+async def test_engine_artifacts_listing_and_exclusions(tmp_path, monkeypatch):
+    """GET /v1/engines/{name}/artifacts lists *.{ext} recursively, excluding junk.
+
+    Excluded: ``*.json`` (sidecars / shared settings), hidden files, ``__pycache__``,
+    and wrong-extension files.
+    """
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    a = _write_artifact(artifacts, "a.ninfer")
+    b = _write_artifact(artifacts, "sub/b.ninfer")
+    _write_artifact(artifacts, "a.ninfer.json")            # a sidecar
+    _write_artifact(artifacts, "ignoreme.txt")             # wrong extension
+    _write_artifact(artifacts, "model.shared-settings.json")
+    _write_artifact(artifacts, ".hidden.ninfer")           # hidden
+    _write_artifact(artifacts, "__pycache__/c.ninfer")     # bytecode cache subtree
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+
+    arts = await server.list_engine_artifacts("ninfer")
+    paths = {x["path"] for x in arts}
+    assert str(a) in paths and str(b) in paths
+    for junk in ("a.ninfer.json", "ignoreme.txt", "model.shared-settings.json",
+                 ".hidden.ninfer", "__pycache__/c.ninfer"):
+        assert str(artifacts / junk) not in paths
+    entry = next(x for x in arts if x["path"] == str(a))
+    assert entry["has_sidecar"] is False and entry["sidecar_path"] == ""
+    assert entry["size"] > 0
+
+
+async def test_artifacts_sidecar_detection_is_content_based(tmp_path, monkeypatch):
+    """Regression (Major #1): has_sidecar is decided by the sidecar's config_key VALUE.
+
+    An arbitrarily-named sidecar pointing at the artifact is detected; a file NAMED
+    like the artifact's derived sidecar but referencing a DIFFERENT artifact is NOT.
+    """
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    art = _write_artifact(artifacts, "model.ninfer")
+    other = _write_artifact(artifacts, "other.ninfer")
+    # arbitrarily named sidecar whose artifact field points at `art`
+    sidecar = artifacts / "totally-unrelated-name.json"
+    sidecar.write_text(json.dumps({"artifact": str(art.resolve()), "model_name": "X"}),
+                       encoding="utf-8")
+    # decoy: filename matches the derived sidecar of `art` but references `other`
+    (artifacts / "model.json").write_text(json.dumps({"artifact": str(other.resolve())}),
+                                          encoding="utf-8")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+
+    arts = {x["path"]: x for x in await server.list_engine_artifacts("ninfer")}
+    assert arts[str(art)]["has_sidecar"] is True
+    assert arts[str(art)]["sidecar_path"] == str(sidecar)   # NOT model.json
+
+
+def test_write_engine_config_creates_absolute_sidecar(tmp_path):
+    """Auto-sidecar write: <artifact-stem>.json next to the artifact, absolute + model_name."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    art = _write_artifact(artifacts, "sub/newmodel.ninfer")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+
+    sidecar = mgr.write_engine_config(art, "New Model", "ninfer")
+    assert sidecar == artifacts / "sub" / "newmodel.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert data["artifact"] == str(art.resolve())   # absolute (ninfer has no cwd)
+    assert data["model_name"] == "New Model"
+
+
+def test_write_engine_config_never_clobbers_existing_sidecar(tmp_path):
+    """A content-matched sidecar (arbitrarily named, extra keys) is reused byte-identically."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    art = _write_artifact(artifacts, "keepme.ninfer")
+    existing = artifacts / "odd.json"
+    existing.write_text(json.dumps(
+        {"artifact": str(art.resolve()), "model_name": "Original", "custom": "preserve me"}),
+        encoding="utf-8")
+    before = existing.read_text(encoding="utf-8")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+
+    out = mgr.write_engine_config(art, "Different Name", "ninfer")
+    assert out == existing
+    assert existing.read_text(encoding="utf-8") == before   # byte-identical, custom key kept
+    assert json.loads(existing.read_text(encoding="utf-8"))["custom"] == "preserve me"
+
+
+async def test_add_engine_card_from_artifact_writes_sidecar_and_registers(tmp_path, monkeypatch):
+    """End-to-end: artifact-only submit writes the sidecar, keys the card off it, registers."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    art = _write_artifact(artifacts, "mymodel.ninfer")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+
+    res = await server.add_engine_card_ep(
+        server.EngineCardCreate(engine="ninfer", artifact=str(art), name="My Model"))
+    assert res == {"id": "My-Model"}
+    sidecar = artifacts / "mymodel.json"
+    assert sidecar.is_file()
+    sdata = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert sdata["artifact"] == str(art.resolve()) and sdata["model_name"] == "My Model"
+    card = json.loads((cards_dir / "mymodel.json").read_text(encoding="utf-8"))  # keyed by sidecar stem
+    assert card["engine_config"] == str(sidecar)
+    assert card["engine"] == "ninfer" and card["name"] == "My Model"
+    assert mgr.models["My-Model"].engine == "ninfer"
+
+
+async def test_add_engine_card_persists_overlay_fields(tmp_path, monkeypatch):
+    """Regression (Major #3): tags/extra_args/min_free_vram_mib/description/pinned persist."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    art = _write_artifact(artifacts, "ovl.ninfer")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+
+    await server.add_engine_card_ep(server.EngineCardCreate(
+        engine="ninfer", artifact=str(art), name="OVL Model",
+        tags=["chat", "vision"], extra_args=["--flash-attn", "--no-torch"],
+        min_free_vram_mib=1234, description="d", pinned=True, default=True))
+    card = json.loads((cards_dir / "ovl.json").read_text(encoding="utf-8"))
+    assert card["tags"] == ["chat", "vision"]
+    assert card["extra_args"] == ["--flash-attn", "--no-torch"]
+    assert card["min_free_vram_mib"] == 1234
+    assert card["description"] == "d" and card["pinned"] is True
+    assert card["default"] is True
+    cfg = mgr.models["OVL-Model"]
+    assert cfg.tags == ["chat", "vision"] and cfg.min_free_vram_mib == 1234
+
+
+async def test_add_engine_card_same_stem_different_artifact_409(tmp_path, monkeypatch):
+    """Regression (Major #2): two same-basename artifacts in different subdirs -> 409."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    a1 = _write_artifact(artifacts, "dir1/x.ninfer")
+    a2 = _write_artifact(artifacts, "dir2/x.ninfer")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+
+    r1 = await server.add_engine_card_ep(
+        server.EngineCardCreate(engine="ninfer", artifact=str(a1), name="One"))
+    assert r1 == {"id": "One"}
+    # a2 resolves to sidecar dir2/x.json; its stem (x) collides with dir1/x.json's card,
+    # and that card's engine_config points at a DIFFERENT artifact.
+    with pytest.raises(HTTPException) as ei:
+        await server.add_engine_card_ep(
+            server.EngineCardCreate(engine="ninfer", artifact=str(a2), name="Two"))
+    assert ei.value.status_code == 409
+    assert "different" in str(ei.value.detail)
+    assert "Two" not in mgr.models and "One" in mgr.models
+
+
+async def test_add_engine_card_engine_config_flow_still_works(tmp_path, monkeypatch):
+    """Backward compat: a pre-existing sidecar path (no artifact) still registers."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    src = tmp_path / "extra" / "legacy.json"
+    src.parent.mkdir()
+    src.write_text(json.dumps({"artifact": "some.model", "model_name": "Legacy"}), encoding="utf-8")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+
+    res = await server.add_engine_card_ep(
+        server.EngineCardCreate(engine="ninfer", engine_config=str(src)))
+    assert res == {"id": "Legacy"}
+    assert json.loads(
+        (cards_dir / "legacy.json").read_text(encoding="utf-8"))["engine_config"] == str(src)
+
+
+async def test_add_engine_card_artifact_only_validates_exactly_one(tmp_path, monkeypatch):
+    """Regression (Major #4): engine_config is Optional so artifact-only is NOT a schema 422.
+
+    Handler logic enforces exactly-one (400); a wrong field TYPE is a schema rejection
+    (the path FastAPI turns into a 422) -- the distinction being pinned here.
+    """
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    art = _write_artifact(artifacts, "ok.ninfer")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+
+    # Artifact-only constructs fine (no schema error -> no FastAPI 422) and succeeds.
+    res = await server.add_engine_card_ep(server.EngineCardCreate(engine="ninfer", artifact=str(art)))
+    assert res == {"id": "ok"}
+
+    with pytest.raises(HTTPException) as ei_none:   # neither source -> handler 400
+        await server.add_engine_card_ep(server.EngineCardCreate(engine="ninfer"))
+    assert ei_none.value.status_code == 400 and "exactly one" in str(ei_none.value.detail)
+
+    with pytest.raises(HTTPException) as ei_both:   # both sources -> handler 400
+        await server.add_engine_card_ep(
+            server.EngineCardCreate(engine="ninfer", artifact=str(art), engine_config=str(art)))
+    assert ei_both.value.status_code == 400
+
+    with pytest.raises(HTTPException) as ei_missing:   # missing artifact file -> handler 400
+        await server.add_engine_card_ep(
+            server.EngineCardCreate(engine="ninfer", artifact=str(artifacts / "nope.ninfer")))
+    assert ei_missing.value.status_code == 400 and "not found" in str(ei_missing.value.detail)
+
+    with pytest.raises(HTTPException) as ei_eng:      # unknown engine -> handler 400
+        await server.add_engine_card_ep(
+            server.EngineCardCreate(engine="ghost", artifact=str(art)))
+    assert ei_eng.value.status_code == 400
+
+    # Schema-level rejection (FastAPI 422 class): a non-int VRAM field, not a handler 400.
+    with pytest.raises(ValidationError):
+        server.EngineCardCreate(engine="ninfer", artifact=str(art), min_free_vram_mib="abc")
+
+
+async def test_engine_artifacts_empty_when_unconfigured_and_unknown_engine_400(tmp_path, monkeypatch):
+    """Empty list when no artifacts_dir/artifact_ext; 400 on an unknown engine."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+    mgr.engines["ninfer"].pop("artifacts_dir")
+    mgr.engines["ninfer"].pop("artifact_ext")
+    assert await server.list_engine_artifacts("ninfer") == []
+
+    with pytest.raises(HTTPException) as ei:
+        await server.list_engine_artifacts("nope")
+    assert ei.value.status_code == 400
+
+
+async def test_list_engines_reports_has_artifacts(tmp_path, monkeypatch):
+    """GET /v1/engines exposes has_artifacts so the UI chooses picker vs manual fallback."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+    assert (await server.list_engines())[0]["has_artifacts"] is True
+    mgr.engines["ninfer"].pop("artifact_ext")
+    assert (await server.list_engines())[0]["has_artifacts"] is False
+
+
+async def test_add_engine_card_foreign_sidecar_at_stem_409(tmp_path, monkeypatch):
+    """Regression: a foreign <stem>.json (config_key -> a DIFFERENT artifact) is NOT
+    overwritten — picker add returns 409 and the foreign file stays byte-identical."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    art = _write_artifact(artifacts, "collide.ninfer")
+    other = _write_artifact(artifacts, "other.ninfer")
+    # A sidecar sitting exactly at the derived stem (art.with_suffix('.json')) but its
+    # config_key VALUE points at `other`, not `art`.
+    foreign = artifacts / "collide.json"
+    foreign.write_text(json.dumps(
+        {"artifact": str(other.resolve()), "model_name": "Other", "keep": 1},
+        indent=2, ensure_ascii=False), encoding="utf-8")
+    before = foreign.read_bytes()
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+
+    with pytest.raises(HTTPException) as ei:
+        await server.add_engine_card_ep(
+            server.EngineCardCreate(engine="ninfer", artifact=str(art), name="Collide"))
+    assert ei.value.status_code == 409
+    assert "different artifact" in str(ei.value.detail)
+    assert foreign.read_bytes() == before            # never clobbered
+    assert "Collide" not in mgr.models               # no card created

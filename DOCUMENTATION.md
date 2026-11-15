@@ -743,15 +743,32 @@ so the reason is visible on the card instead of surfacing as an opaque 400 on Lo
 fetched once at startup and after add/delete — not on the per-tick refresh, since it is
 static config.
 
+#### `GET /v1/engines/{name}/artifacts`
+
+List candidate engine artifacts for the WebUI bridge-card picker. Recursively scans the
+engine's `artifacts_dir` for files ending in `artifact_ext` (both configured under
+`engines.<name>`), excluding `*.json`, `*.shared-settings.json`, hidden files and
+`__pycache__`. Each is reported as `path` / `size` / `has_sidecar` / `sidecar_path`;
+`has_sidecar` is decided **by content** — a sibling `.json` whose engine `config_key`
+field points at this artifact — not by a derived filename. An empty list means no picker
+is configured, so the UI falls back to a manual `engine_config` path. `400` on unknown engine.
+
 #### `POST /v1/models/engine`
 
-Register a bridge card for any configured engine.
-Request body: `{ "engine": "...", "engine_config": "/path/to/config.json", "name": "optional display name" }`.
+Register a bridge card for any configured engine. **Exactly one of** `engine_config` (an
+existing sidecar path) **or** `artifact` (the artifact itself) must be supplied, else `400`.
+
+- Manual: `{ "engine": "...", "engine_config": "/path/to/sidecar.json", "name": "optional" }`.
+- Artifact picker: `{ "engine": "...", "artifact": "/path/to/model.ninfer" }`. The handler writes a sidecar next to the artifact (or reuses a content-matched one verbatim) and keys the card off that **resolved sidecar**; the sidecar stores an absolute `config_key` value and `model_name` (from `name`, else the artifact stem).
+
+Optional one-shot overlay fields copied onto the card: `name`, `description`, `tags`
+(list), `extra_args` (list), `min_free_vram_mib` (int), `pinned` (bool), `default` (bool).
+`name` is both the display name and the sidecar's `model_name`.
 Returns `{"id": "<model_id>"}`.
 
 **Error Responses:**
-- `400 Bad Request`: Unknown/misconfigured engine or invalid engine config.
-- `409 Conflict`: Model id already exists.
+- `400 Bad Request`: Unknown/misconfigured engine; neither or both of `artifact`/`engine_config`; a non-file `artifact`; or an invalid engine config/sidecar.
+- `409 Conflict`: Model id or name already exists, or the resolved card key already points at a different engine config.
 
 #### `POST /v1/models/strata`
 
