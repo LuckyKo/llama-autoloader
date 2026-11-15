@@ -296,6 +296,14 @@ Example cURL:
   <div class="modal">
     <h2>Add engine bridge card</h2>
     <div class="form-row">
+      <label>Artifacts folder</label>
+      <!-- Global scan base shared by all engines; each engine filters by its own extension.
+           Prefilled from GET /v1/engines[0].artifacts_base_dir; saved on change via
+           POST /v1/settings/artifacts_base_dir (persisted to config.yaml). -->
+      <input id="ea-artifacts-base" placeholder="base folder to scan for engine artifacts" />
+      <div style="color:var(--muted);font-size:11px;">Shared base for all engines. Change applies immediately and is saved to config.yaml.</div>
+    </div>
+    <div class="form-row">
       <label>Engine</label>
       <!-- Populated from GET /v1/engines; engines with an error are shown but disabled
            so the reason is visible instead of the option silently vanishing. -->

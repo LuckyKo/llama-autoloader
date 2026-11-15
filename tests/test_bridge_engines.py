@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
+import yaml
 
 import server
 from server import ModelManager, ModelConfig, _DEFAULT_ARGV
@@ -1224,10 +1225,11 @@ def _ninfer_manager(tmp_path, models_dir, artifacts_dir, cards_dir) -> ModelMana
     Mirrors the real ninfer engine (``config_key: artifact``, native argv referencing
     ``{artifact}``/``{port}``/``{model_id}``) so boot validation does NOT require an
     interpreter and the engine is 'ready' for the add endpoint. No configs_dir: only the
-    artifacts_dir/artifact_ext picker path is exercised. Nothing is ever launched.
+    global artifacts_base_dir/artifact_ext picker path is exercised. Nothing is launched.
     """
     cfg = _make_cfg({
         "models": {"root_dir": str(models_dir), "save_state_dir": str(models_dir / "states")},
+        "artifacts_base_dir": str(artifacts_dir),
         "engines": {
             "ninfer": {
                 "enabled": True,
@@ -1236,7 +1238,6 @@ def _ninfer_manager(tmp_path, models_dir, artifacts_dir, cards_dir) -> ModelMana
                 "config_key": "artifact",
                 "derive_config": False,
                 "artifact_ext": ".ninfer",
-                "artifacts_dir": str(artifacts_dir),
                 "cards_dir": str(cards_dir),
                 "ready_timeout_seconds": 600,
             },
@@ -1474,14 +1475,14 @@ async def test_add_engine_card_artifact_only_validates_exactly_one(tmp_path, mon
 
 
 async def test_engine_artifacts_empty_when_unconfigured_and_unknown_engine_400(tmp_path, monkeypatch):
-    """Empty list when no artifacts_dir/artifact_ext; 400 on an unknown engine."""
+    """Empty list when the global base or artifact_ext is unset; 400 on unknown engine."""
     models_dir = tmp_path / "models"; models_dir.mkdir()
     artifacts = tmp_path / "artifacts"; artifacts.mkdir()
     cards_dir = tmp_path / "cards"; cards_dir.mkdir()
     mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
     mgr.scan(); _use_manager(monkeypatch, mgr)
-    mgr.engines["ninfer"].pop("artifacts_dir")
-    mgr.engines["ninfer"].pop("artifact_ext")
+    mgr.artifacts_base_dir = None              # global base unset
+    mgr.engines["ninfer"].pop("artifact_ext")  # per-engine filter unset
     assert await server.list_engine_artifacts("ninfer") == []
 
     with pytest.raises(HTTPException) as ei:
@@ -1526,3 +1527,67 @@ async def test_add_engine_card_foreign_sidecar_at_stem_409(tmp_path, monkeypatch
     assert "different artifact" in str(ei.value.detail)
     assert foreign.read_bytes() == before            # never clobbered
     assert "Collide" not in mgr.models               # no card created
+
+
+async def test_set_artifacts_base_dir_persists_and_reloads(tmp_path, monkeypatch):
+    """POST /v1/settings/artifacts_base_dir writes config.yaml + reloads the runtime base."""
+    cfg_path = tmp_path / "config.yaml"
+    monkeypatch.setattr(server, "CONFIG_PATH", str(cfg_path))
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    target = tmp_path / "newbase"; target.mkdir()
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+    assert mgr.artifacts_base_dir == Path(artifacts).resolve()
+
+    res = await server.set_artifacts_base_dir(server.ArtifactsBaseDirSet(path=str(target)))
+    assert Path(res["artifacts_base_dir"]) == target.resolve()
+    assert mgr.artifacts_base_dir == target.resolve()           # runtime reload
+    written = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert Path(written["artifacts_base_dir"]).resolve() == target.resolve()
+
+
+async def test_set_artifacts_base_dir_rejects_missing_dir(tmp_path, monkeypatch):
+    """A non-existent path → 400; runtime base unchanged, nothing written."""
+    monkeypatch.setattr(server, "CONFIG_PATH", str(tmp_path / "config.yaml"))
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+    before = mgr.artifacts_base_dir
+    with pytest.raises(HTTPException) as ei:
+        await server.set_artifacts_base_dir(
+            server.ArtifactsBaseDirSet(path=str(tmp_path / "no_such_dir")))
+    assert ei.value.status_code == 400
+    assert mgr.artifacts_base_dir == before
+
+
+async def test_engine_artifacts_scan_recurses_under_global_base(tmp_path, monkeypatch):
+    """Global base is scanned recursively: a .ninfer under an engine-named subdir
+    (the real Beta/NInfer layout) is found via the shared base + per-engine ext."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    base = tmp_path / "base"; (base / "NInfer").mkdir(parents=True)
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    _write_artifact(base, "NInfer/zz.ninfer")
+    mgr = _ninfer_manager(tmp_path, models_dir, base, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+    arts = await server.list_engine_artifacts("ninfer")
+    assert any(Path(x["path"]).name == "zz.ninfer" for x in arts)
+
+
+async def test_set_artifacts_base_dir_rejects_relative_path(tmp_path, monkeypatch):
+    """A relative path → 400 (the base must be absolute)."""
+    monkeypatch.setattr(server, "CONFIG_PATH", str(tmp_path / "config.yaml"))
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan(); _use_manager(monkeypatch, mgr)
+    before = mgr.artifacts_base_dir
+    with pytest.raises(HTTPException) as ei:
+        await server.set_artifacts_base_dir(
+            server.ArtifactsBaseDirSet(path="relative/sub"))
+    assert ei.value.status_code == 400
+    assert mgr.artifacts_base_dir == before

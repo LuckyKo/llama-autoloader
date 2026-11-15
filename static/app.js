@@ -1189,6 +1189,8 @@ async function loadEngineOptions() {
   }).join('');
   const firstReady = engines.find(en => en.ready);
   if (firstReady) sel.value = firstReady.name;
+  // Global base is the same across engines; prefill the shared folder control from it.
+  $('ea-artifacts-base').value = (engines[0] && engines[0].artifacts_base_dir) || '';
   // Spell out the problems below the dropdown. Disabled options cannot be clicked, so
   // without this the reason would only exist inside an unselectable <option> label.
   const problems = engines.filter(en => !en.ready);
@@ -1253,6 +1255,22 @@ $('btn-add-engine').onclick = () => {
 $('ea-engine').onchange = () => loadArtifactOptions($('ea-engine').value);
 
 $('ea-cancel').onclick = () => $('engine-add-overlay').classList.remove('active');
+
+$('ea-artifacts-base').onchange = async () => {
+  const v = $('ea-artifacts-base').value.trim();
+  if (!v) return;
+  try {
+    const res = await apiJSON('/v1/settings/artifacts_base_dir', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ path: v })
+    });
+    $('ea-artifacts-base').value = res.artifacts_base_dir;  // show server-resolved path
+    showToast(`Artifacts folder set to ${res.artifacts_base_dir}`, 'success');
+    loadArtifactOptions($('ea-engine').value);  // picker reflects the new base
+  } catch (e) {
+    showToast('Could not set artifacts folder: ' + (e.message || e), 'error');
+  }
+};
 
 $('ea-add').onclick = async () => {
   const engine = $('ea-engine').value;

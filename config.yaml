@@ -37,7 +37,7 @@ engines:
     serve_script: N:/work/WD/Strata/serve/server.py
   ninfer:
     argv:
-    - N:/work/WD/ninfer-all/build-win-120a/apps/ninfer-serve.exe
+    - N:/work/stuff/Beta/llama-autoloader/backends/ninfer-win-x86_64-nvidia-cuda13.4-120a-custom-5bbae8df/ninfer-serve.exe
     - '{artifact}'
     - --port
     - '{port}'
@@ -48,7 +48,6 @@ engines:
     - --slot-save-path
     - N:/work/stuff/Beta/llama-autoloader/states
     artifact_ext: .ninfer
-    artifacts_dir: N:/work/stuff/Beta/NInfer
     config_key: artifact
     derive_config: false
     enabled: true
@@ -96,7 +95,7 @@ llama_server:
   binary: llama-server
   default_args: --no-webui --parallel 1 --jinja --kv-unified --cache-ram 32768
   default_n_gpu_layers: 999
-  selected_backend: llama.cpp-win-x86_64-nvidia-cuda13-avx2-0.8.0-custom-0d334f85e
+  selected_backend: llama.cpp-win-x86_64-nvidia-cuda13-avx2-1.0.0-custom-dcfb525ea
 logging:
   backup_count: 5
   enabled: true
@@ -104,10 +103,11 @@ logging:
   level: INFO
   log_dir: ./logs
   max_bytes: 10485760
+artifacts_base_dir: N:/work/stuff/Beta/NInfer
 models:
   auto_save_state: false
   idle_timeout_seconds: 3600
-  max_loaded_models: 3
+  max_loaded_models: 1
   occupancy_profiles: true
   root_dir: n:/work/stuff/Beta
   save_state_dir: N:/work/stuff/Beta/llama-autoloader/states
@@ -115,8 +115,8 @@ models:
   save_state_max_bytes: 17179869184
   vram:
     enabled: true
-    marginal_shortfall_mb: 64
     headroom_mb: 512
-    ram_headroom_mb: 4096
+    marginal_shortfall_mb: 64
+    ram_headroom_mb: 512
     unknown: evict_all
     reclaim_wait_s: 1.5

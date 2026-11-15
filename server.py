@@ -1328,6 +1328,11 @@ class ModelManager:
         # Bridge-card engine registry: {} => feature fully inert (no engines: section).
         self.engines = _normalize_engines(cfg)
         self.cards_dir = Path(cfg.get("cards_dir", "./engine_cards"))
+        # Single GLOBAL scan base shared by all engines; each engine filters by its own
+        # artifact_ext. None => no artifact picker (UI falls back to manual config path).
+        # Runtime-settable via POST /v1/settings/artifacts_base_dir (persisted to config).
+        self.artifacts_base_dir = (Path(cfg["artifacts_base_dir"]).resolve()
+                                   if cfg.get("artifacts_base_dir") else None)
         self.temp_dir = Path(__file__).resolve().parent / "temp"
         self._lock = asyncio.Lock()
         self._loading_tasks: Dict[str, asyncio.Task] = {}
@@ -1929,19 +1934,19 @@ class ModelManager:
         return sidecar
 
     def _scan_engine_artifacts(self, engine_name: str) -> List[Dict[str, Any]]:
-        """Recursively list candidate engine artifacts under ``artifacts_dir``.
+        """Recursively list candidate engine artifacts under the global ``artifacts_base_dir``.
 
         A candidate is a file ending in ``artifact_ext`` (case-insensitive), excluding
         hidden files, ``__pycache__`` subtrees, and ``*.json`` (a sidecar is not an
         artifact). ``has_sidecar``/``sidecar_path`` are resolved BY CONTENT: a sidecar's
         link to the artifact is its ``config_key`` field, not its filename, so an
         arbitrarily-named existing sidecar is recognised and the picker can hint one is
-        already present. Returns [] when the engine has no ``artifacts_dir``/
-        ``artifact_ext`` — the WebUI then falls back to the manual config-path input.
+        already present. Returns [] when the global ``artifacts_base_dir`` is unset or
+        the engine has no ``artifact_ext`` — the WebUI then falls back to the manual path.
         """
         spec = self.engines.get(engine_name) or {}
-        art_dir = spec.get("artifacts_dir")
-        art_ext = spec.get("artifact_ext")
+        art_dir = self.artifacts_base_dir  # global base, shared across engines
+        art_ext = spec.get("artifact_ext")  # per-engine extension filter
         if not art_dir or not art_ext:
             return []
         root = Path(art_dir)
@@ -6565,9 +6570,12 @@ async def list_engines():
             "error": error or "",
             "cards_dir": str(manager._cards_dir_for(name)),
             "has_configs_dir": bool(spec.get("configs_dir")),
-            # True when artifacts_dir + artifact_ext are set, so the WebUI offers the
-            # artifact picker instead of requiring a hand-written config path.
-            "has_artifacts": bool(spec.get("artifacts_dir") and spec.get("artifact_ext")),
+            # Global scan base (shared across engines); "" when unset. Exposed so the UI
+            # can show/edit it via POST /v1/settings/artifacts_base_dir.
+            "artifacts_base_dir": str(manager.artifacts_base_dir) if manager.artifacts_base_dir else "",
+            # True when a global base + the engine's artifact_ext are set, so the WebUI
+            # offers the artifact picker instead of requiring a hand-written config path.
+            "has_artifacts": bool(manager.artifacts_base_dir and spec.get("artifact_ext")),
         })
     return out
 
@@ -6575,7 +6583,7 @@ async def list_engines():
 async def list_engine_artifacts(name: str):
     """Candidate engine artifacts for the WebUI bridge-card picker.
 
-    Recursively scans the engine's ``artifacts_dir`` for ``artifact_ext`` files (see
+    Recursively scans the global ``artifacts_base_dir`` for ``artifact_ext`` files (see
     ``ModelManager._scan_engine_artifacts``), reporting each as
     ``path``/``size``/``has_sidecar``/``sidecar_path``; ``has_sidecar`` is decided by
     CONTENT (the sidecar's config_key field), not by filename. An empty list means no
@@ -6586,6 +6594,43 @@ async def list_engine_artifacts(name: str):
         raise HTTPException(400, f"Unknown engine '{name}'. "
                                  f"Add an engines.{name} section to config.yaml")
     return await asyncio.to_thread(manager._scan_engine_artifacts, name)
+
+
+class ArtifactsBaseDirSet(BaseModel):
+    """Body for POST /v1/settings/artifacts_base_dir."""
+    path: str
+
+
+@app.post("/v1/settings/artifacts_base_dir")
+async def set_artifacts_base_dir(body: ArtifactsBaseDirSet):
+    """Repoint the artifact picker at a new global scan base (persisted to config.yaml).
+
+    ``path`` must be an EXISTING ABSOLUTE directory, else 400. The value is written to
+    the top-level ``artifacts_base_dir`` in config.yaml atomically (same idiom as
+    ``POST /v1/backend/select``) and ``manager.artifacts_base_dir`` is reloaded
+    immediately so the picker reflects it without a restart. Local single-user tool: a
+    validated absolute existing dir is sufficient, and the base is deliberately NOT
+    locked to a fixed tree since being user-configurable is the point. Returns the new
+    base as an absolute path string.
+    """
+    candidate = Path(body.path.strip())
+    if not candidate.is_absolute():
+        raise HTTPException(400, "artifacts_base_dir must be an absolute path")
+    if not candidate.is_dir():
+        raise HTTPException(400, f"not an existing directory: {body.path}")
+    resolved = str(candidate.resolve())
+    manager.artifacts_base_dir = candidate.resolve()
+    manager.cfg["artifacts_base_dir"] = resolved
+    try:
+        _atomic_write_text(
+            CONFIG_PATH,
+            yaml.safe_dump(manager.cfg, default_flow_style=False, sort_keys=False,
+                           allow_unicode=True),
+        )
+    except OSError as e:
+        raise HTTPException(500, f"failed to persist artifacts_base_dir to {CONFIG_PATH}: {e}")
+    log.info(f"Artifacts base dir set to '{resolved}' (persisted to {CONFIG_PATH})")
+    return {"artifacts_base_dir": resolved}
 
 @app.get("/v1/mmproj")
 async def list_projectors():
