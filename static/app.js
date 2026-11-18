@@ -889,6 +889,10 @@ function openEditModal(id) {
   const m = modelsCache.find(x => x.id === id);
   if (!m) return;
   editingId = id;
+  $('f-artifact-row').style.display = 'none';
+  $('f-artifact').innerHTML = '';
+  $('f-engine-config').disabled = false;
+  $('f-artifact-hint').style.display = 'none';
   $('f-name').value = m.name || '';
   $('f-desc').value = m.description || '';
   $('f-backend').value = m.backend || '';
@@ -931,6 +935,7 @@ function openEditModal(id) {
     $('f-engine-config').value = m.engine_config || '';
     $('f-min-free-vram-mib').value = m.min_free_vram_mib || 0;
     $('f-extra-args').value = (m.extra_args || []).join(' ');
+    loadEditArtifactOptions(m.engine, id);
   }
   $('modal-overlay').classList.add('active');
 }
@@ -964,9 +969,11 @@ $('modal-save').onclick = async () => {
   const currentModel = modelsCache.find(x => x.id === editingId);
   const isBridge = !!(currentModel && currentModel.engine && currentModel.engine !== 'llama');
   if (isBridge) {
-    // The engine-config path is now writable (E27): it used to have an input but no
-    // reader, so edits were silently discarded and a wrong path was unfixable in the UI.
-    body.engine_config = $('f-engine-config').value.trim();
+    // Prefer the artifact picker when available; otherwise keep the manual config path.
+    const artifact = $('f-artifact').value;
+    const pickerActive = $('f-artifact-row').style.display === 'block' && !!artifact;
+    if (pickerActive) body.artifact = artifact;
+    else body.engine_config = $('f-engine-config').value.trim();
     body.min_free_vram_mib = parseInt($('f-min-free-vram-mib').value, 10) || 0;
     body.extra_args = $('f-extra-args').value.split(/\s+/).filter(Boolean);
     // Llama-only keys must not leak into a bridge card file.
@@ -1197,6 +1204,36 @@ async function loadEngineOptions() {
   $('ea-error-row').style.display = problems.length ? 'block' : 'none';
   $('ea-error').textContent = problems.map(en => `${en.name}: ${en.error}`).join(' · ');
   loadArtifactOptions(sel.value);
+}
+
+async function loadEditArtifactOptions(engine, modelId) {
+  const row = $('f-artifact-row');
+  const sel = $('f-artifact');
+  const cfgInput = $('f-engine-config');
+  const hint = $('f-artifact-hint');
+  cfgInput.disabled = false;
+  hint.style.display = 'none';
+  row.style.display = 'none';
+  sel.innerHTML = '';
+  if (!engine) return;
+  let arts = [];
+  try {
+    arts = await apiJSON(`/v1/engines/${encodeURIComponent(engine)}/artifacts`) || [];
+  } catch (e) {
+    arts = [];
+  }
+  if (editingId !== modelId) return;
+  const current = modelsCache.find(x => x.id === modelId);
+  if (!current || current.engine !== engine) return;
+  if (!arts.length) return;
+  sel.innerHTML = arts.map(a =>
+    `<option value="${esc(a.path)}">${esc(a.path)}${a.has_sidecar ? ' — sidecar exists' : ' — new sidecar'}</option>`
+  ).join('');
+  row.style.display = 'block';
+  cfgInput.value = '';
+  cfgInput.disabled = true;
+  hint.textContent = 'Disabled — saving reuses or creates a sidecar next to the selected artifact.';
+  hint.style.display = 'block';
 }
 
 // Populate the artifact picker for ``engine`` and toggle it against the manual

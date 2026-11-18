@@ -925,6 +925,51 @@ async def test_update_config_can_change_engine_config_path(tmp_path, monkeypatch
     assert "engine" not in server.ModelConfigUpdate.model_fields
 
 
+async def test_update_config_can_repoint_to_artifact(tmp_path, monkeypatch):
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    art = _write_artifact(artifacts, "new-model.ninfer")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan()
+    _use_manager(monkeypatch, mgr)
+    res = await server.add_engine_card_ep(
+        server.EngineCardCreate(engine="ninfer", artifact=str(
+            _write_artifact(artifacts, "old-model.ninfer")), name="Picker Card"))
+
+    saved = await server.update_model_config(
+        res["id"], server.ModelConfigUpdate(artifact=str(art)))
+    sidecar = art.with_suffix(".json")
+    assert saved["engine_config"] == str(sidecar)
+    assert saved["artifact"] == str(art)
+    assert sidecar.is_file()
+    sidecar_data = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert sidecar_data["model_name"] == "Picker Card"
+
+
+async def test_update_config_artifact_foreign_sidecar_409(tmp_path, monkeypatch):
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    artifacts = tmp_path / "artifacts"; artifacts.mkdir()
+    cards_dir = tmp_path / "cards"; cards_dir.mkdir()
+    art = _write_artifact(artifacts, "collide.ninfer")
+    other = _write_artifact(artifacts, "other.ninfer")
+    foreign = artifacts / "collide.json"
+    foreign.write_text(json.dumps({"artifact": str(other.resolve())}), encoding="utf-8")
+    mgr = _ninfer_manager(tmp_path, models_dir, artifacts, cards_dir)
+    mgr.scan()
+    _use_manager(monkeypatch, mgr)
+    res = await server.add_engine_card_ep(
+        server.EngineCardCreate(engine="ninfer", artifact=str(
+            _write_artifact(artifacts, "old-model.ninfer")), name="Keep Card"))
+    before = foreign.read_bytes()
+
+    with pytest.raises(HTTPException) as ei:
+        await server.update_model_config(
+            res["id"], server.ModelConfigUpdate(artifact=str(art)))
+    assert ei.value.status_code == 409
+    assert foreign.read_bytes() == before
+
+
 async def test_legacy_card_file_with_strata_config_key_loads(tmp_path):
     """§5: a pre-registry card (strata_config, no engine) still registers as strata."""
     models_dir = tmp_path / "models"; models_dir.mkdir()

@@ -5893,6 +5893,7 @@ class ModelConfigUpdate(BaseModel):
     # Bridge-card fields (llama cards ignore them). The engine NAME is intentionally
     # ABSENT: a card must not be able to re-engine itself (see _make_engine_config).
     engine_config: Optional[str] = None
+    artifact: Optional[str] = None
     min_free_vram_mib: Optional[int] = None
     extra_args: Optional[List[str]] = None
 
@@ -6383,6 +6384,9 @@ async def update_model_config(model_id: str, body: ModelConfigUpdate):
     cfg_live = await manager.get_config(mid)
     if cfg_live is None:
         raise HTTPException(404, "Unknown model")
+    if cfg_live.is_bridge and body.artifact and body.engine_config:
+        raise HTTPException(
+            400, "exactly one of 'artifact' or 'engine_config' may be supplied")
     # Validate/edit a COPY: the old code mutated the live config in place, so a
     # rejected field (e.g. a duplicate name) left the in-memory registry dirty
     # even though the request returned 500 and nothing was persisted.
@@ -6399,6 +6403,24 @@ async def update_model_config(model_id: str, body: ModelConfigUpdate):
                          f"Use an empty string to reset to auto-detection.")
             cfg.type_override = v
             continue   # never setattr(cfg, "model_type", ...) — that field is derived
+        if k == "artifact" and cfg.is_bridge:
+            art_path = Path(v)
+            if not art_path.is_file():
+                raise HTTPException(
+                    400, f"artifact not found or is not a file: {v}")
+            try:
+                cfg_path = await asyncio.to_thread(
+                    manager.write_engine_config, art_path,
+                    cfg.name or art_path.stem, cfg.engine)
+            except SidecarCollision as exc:
+                raise HTTPException(
+                    409, f"a sidecar at {exc.path} already belongs to a different artifact")
+            cfg.engine_config = str(cfg_path)
+            cfg.artifact = str(art_path)
+            if cfg.name:
+                await asyncio.to_thread(
+                    manager._write_bridge_name_to_config, cfg_path, cfg.name)
+            continue
         if k == "engine_config" and cfg.is_bridge:
             # Pointing a bridge card at a new engine config must be validated exactly the
             # way the add path does it, or the card is broken until the next rescan.
