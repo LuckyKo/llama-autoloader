@@ -994,6 +994,29 @@ class TestState:
     async def test_list_states_empty(self, mgr):
         assert await mgr.list_states("m.gguf") == []
 
+    async def test_save_state_unloaded_model_names_the_unsaved_label(self, mgr):
+        """A park-time save for an evicted model says what was not saved (BUG_0024)."""
+        from fastapi import HTTPException
+
+        mgr.loaded.pop("m.gguf")
+        with pytest.raises(HTTPException) as exc:
+            await mgr.save_state("m.gguf", "Compressor_warm")
+
+        assert exc.value.status_code == 400
+        assert "not resident" in exc.value.detail
+        assert "Compressor_warm" in exc.value.detail
+        assert "not saved" in exc.value.detail
+
+    async def test_save_state_unknown_model_names_the_unsaved_label(self, mgr):
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as exc:
+            await mgr.save_state("no-such-model", "Parked")
+
+        assert exc.value.status_code == 400
+        assert "does not resolve" in exc.value.detail
+        assert "Parked" in exc.value.detail
+
     async def test_load_state_restores_when_loaded(self, mgr):
         (mgr.save_state_dir / "m.gguf.default.bin").write_bytes(b"state")
         with patch.object(mgr, "_perform_slot_restore", new=AsyncMock()) as mock_restore:

@@ -594,14 +594,28 @@ so callers can retry the unload rather than assuming the memory was freed.
 
 #### `POST /v1/models/{model_id}/state/save`
 
-Save slot 0 KV cache state to a file. State files are stored in `save_state_dir` with naming convention `{sanitized_model_id}.{sanitized_label}.bin`. Path separators and `..` are stripped from both model_id and label for safety.
+Save KV cache state to a file. State files are stored in `save_state_dir` with naming convention `{sanitized_model_id}.{sanitized_label}.bin`. Path separators and `..` are stripped from both model_id and label for safety.
 
 **Request Body:**
 ```json
 {
-  "label": "mystate"
+  "label": "mystate",
+  "session_digest": "3dedad9d832949e2"
 }
 ```
+
+`session_digest` is optional and NInfer-specific. NInfer retains finished sessions in a
+bounded catalog (several cells, `--checkpoint-sessions` protects only the N most recent
+from eviction) and reports the digest of the cell a finished turn was retained under,
+beside the final SSE chunk. Supplying it makes the save resolve **that** cell and send
+`if_digest` as a precondition, so a save cannot capture a sibling agent's session that
+happens to occupy slot 0. Empty (the default) keeps the legacy single-slot behaviour.
+
+> **Retention is the caller's responsibility.** A session can only be saved while the
+> engine still retains it — eviction under memory pressure, or simply extending the
+> conversation past the captured digest, makes it unresolvable. Save each instance at
+> the end of its turn (while resident *and* retained), not at park time; a model that
+> has already been evicted cannot be snapshotted at all.
 
 **Response Schema:**
 ```json
@@ -613,7 +627,18 @@ Save slot 0 KV cache state to a file. State files are stored in `save_state_dir`
 ```
 
 **Error Responses:**
-- `400 Bad Request`: Model not loaded.
+- `400 Bad Request`: Model not loaded. The detail names the label and states that no
+  state was written (the model was evicted or never resolved) so a batch caller can
+  record *why* a parked instance has no snapshot.
+- `409 Conflict` (`slot_session_mismatch`): a `session_digest` was supplied but no
+  retained cell carries it. The detail lists the cells that *are* retained (slot id,
+  digest prefix, token depth), and notes when the digest survives only as an earlier
+  checkpoint of another cell's current session (i.e. the conversation was extended
+  after the digest was captured). The refusal is deliberate — saving anyway would write
+  a sibling's KV into this label's file (BUG_0187).
+- `503 Service Unavailable` (`slot_listing_unavailable`): the catalog could not be read
+  (engine unreachable, still loading, or malformed listing). Retryable: this says
+  nothing about whether the session still exists.
 - `500 Internal Server Error`: Save operation failed (e.g., llama-server unresponsive).
 
 #### `POST /v1/models/{model_id}/state/load`

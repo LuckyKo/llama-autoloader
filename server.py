@@ -965,6 +965,12 @@ class EngineSlotError(RuntimeError):
     forward it verbatim instead of returning a generic 500 that discards the real
     reason. Subclasses RuntimeError so any pre-existing ``except Exception`` still
     catches it; callers wanting the engine's real status catch this FIRST.
+
+    Also raised by the autoloader's own digest guard (BUG_0187) and its catalog
+    inspection (BUG_0024): ``slot_session_mismatch`` 409 when the requested session
+    is genuinely absent, and ``slot_listing_unavailable`` 503 when the catalog could
+    not be read at all (unreachable, still loading, or malformed listing) — the
+    latter is retryable rather than a statement about the session.
     """
 
     def __init__(self, code: str, message: str, status_code: int):
@@ -4932,6 +4938,43 @@ class ModelManager:
             log.debug(f"State temp cleanup failed: {e}")
         return removed
 
+    @staticmethod
+    def _describe_slot_inventory(slots: list) -> str:
+        """Summarise the sessions the engine currently retains (BUG_0024).
+
+        A digest guard refusal only says "not found"; the caller cannot tell whether
+        its session was evicted by memory pressure, extended past the captured digest,
+        or never retained. Listing each retained cell's id, digest prefix and depth
+        makes that visible without exposing the full session identity in the log.
+        """
+        retained = []
+        for entry in slots:
+            if not isinstance(entry, dict) or not entry.get("retained"):
+                continue
+            digest = str(entry.get("session_digest") or "")[:12] or "?"
+            tokens = entry.get("n_prompt_tokens")
+            depth = f", {tokens:,} tok" if isinstance(tokens, int) else ""
+            retained.append(f"slot {entry.get('id')} session {digest}{depth}")
+        return ", ".join(retained) if retained else "none"
+
+    @staticmethod
+    def _digest_checkpoint_cells(slots: list, session_digest: str) -> list:
+        """Retained cells that still carry ``session_digest`` as an earlier checkpoint.
+
+        A cell's ``checkpoints`` are restorable points *within* its current session;
+        a match means the conversation was extended after the digest was captured, not
+        that the checkpoint can be written to a file (save writes the cell's endpoint).
+        """
+        cells = []
+        for entry in slots:
+            if not isinstance(entry, dict) or not entry.get("retained"):
+                continue
+            for checkpoint in entry.get("checkpoints") or []:
+                if isinstance(checkpoint, dict) and checkpoint.get("session_digest") == session_digest:
+                    cells.append(f"slot {entry.get('id')}")
+                    break
+        return cells
+
     async def _resolve_session_slot(self, port: int, model_id: str, session_digest: str,
                                     timeout: float = 120.0) -> int:
         """Map a session digest to the catalog cell that retains it (BUG_0187).
@@ -4944,8 +4987,11 @@ class ModelManager:
         captured whichever sibling dominated the single shared slot — an unrelated
         agent's conversation written into the caller's state file.
 
-        Raises EngineSlotError (→ faithful 409) when the digest cannot be resolved, so
-        the caller fails honestly instead of saving a sibling's session.
+        Two distinct failures are reported (BUG_0024): an uninspectable catalog (engine
+        unreachable/loading/garbled listing) is a RETRYABLE 503, while a readable
+        catalog that does not retain the digest is a 409 naming what it does retain.
+        Collapsing both into 409 made a transient engine state look like permanent
+        KV-state loss.
         """
         base = f"http://127.0.0.1:{port}"
         model_param = f"?model={model_id}" if model_id else ""
@@ -4954,23 +5000,23 @@ class ModelManager:
         except Exception as e:
             detail = str(e) or repr(e)
             raise EngineSlotError(
-                "slot_session_mismatch",
+                "slot_listing_unavailable",
                 f"cannot list slots to resolve session digest {session_digest}: {detail}",
-                409)
+                503)
         if r.status_code != 200:
             raise EngineSlotError(
-                "slot_session_mismatch",
+                "slot_listing_unavailable",
                 f"cannot list slots to resolve session digest {session_digest}: HTTP {r.status_code}",
-                409)
+                503)
         try:
             slots = r.json()
         except Exception:
             slots = None
         if not isinstance(slots, list):
             raise EngineSlotError(
-                "slot_session_mismatch",
+                "slot_listing_unavailable",
                 f"slot listing is not a JSON array; cannot resolve session digest {session_digest}",
-                409)
+                503)
         for entry in slots:
             if not isinstance(entry, dict):
                 continue
@@ -4979,16 +5025,20 @@ class ModelManager:
                     return int(entry.get("id"))
                 except (TypeError, ValueError):
                     break
-        log.warning(
-            f"Refusing slot save: no retained slot carries session digest {session_digest} "
-            f"on port {port} (the caller's session was evicted or replaced); "
-            f"slot 0 may hold a sibling's KV"
-        )
-        raise EngineSlotError(
-            "slot_session_mismatch",
+        detail = (
             f"no retained slot carries session digest {session_digest}; "
-            f"refusing to save another session's slot",
-            409)
+            f"refusing to save another session's slot "
+            f"(retained now: {self._describe_slot_inventory(slots)})"
+        )
+        checkpoint_cells = self._digest_checkpoint_cells(slots, session_digest)
+        if checkpoint_cells:
+            detail += (
+                f"; the digest is still a checkpoint of {', '.join(checkpoint_cells)}, "
+                f"so that conversation was extended after it was captured — a save writes "
+                f"the cell's current endpoint, not the checkpoint"
+            )
+        log.warning(f"Refusing slot save on port {port}: {detail}")
+        raise EngineSlotError("slot_session_mismatch", detail, 409)
 
     async def _perform_slot_action(self, action: str, port: int, state_path: Path,
                                    timeout: float = 120.0, model_id: str = "",
@@ -5105,10 +5155,20 @@ class ModelManager:
                          session_digest: str = "") -> Path:
         model_id = await self.resolve_model_id_strict(model_id_input)
         if not model_id:
-            raise HTTPException(400, "Model not loaded")
+            # Distinguish "cannot snapshot this" from a generic bad request (BUG_0024):
+            # the caller parks instances by label and must be able to record *why* a
+            # state was not saved (never-loaded/unknown model here, evicted below).
+            raise HTTPException(
+                400,
+                f"Model not loaded: {model_id_input!r} does not resolve to a known model; "
+                f"state for label {label!r} was not saved")
         async with self._lock:
             if model_id not in self.loaded:
-                raise HTTPException(400, "Model not loaded")
+                raise HTTPException(
+                    400,
+                    f"Model not loaded: {model_id} is not resident; state for label "
+                    f"{label!r} was not saved (snapshot while it is loaded — an evicted "
+                    f"engine cannot be saved)")
             lm = self.loaded[model_id]
         mid_clean = self._sanitize_model_id(model_id)
         label_clean = self._sanitize_label(label)

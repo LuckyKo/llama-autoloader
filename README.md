@@ -632,6 +632,20 @@ curl -X POST http://127.0.0.1:9124/v1/models/MyModel-Q4_K_M.gguf/state/save \
   -d '{"label": "my-session"}'
 ```
 
+NInfer engines can additionally pin the save to the caller's own retained session. The
+Chat Completions response reports a `session_digest` beside the final SSE chunk; pass it
+back so the save cannot capture another agent's session in the shared slot:
+
+```bash
+curl -X POST http://127.0.0.1:9124/v1/models/MyModel-Q4_K_M.gguf/state/save \
+  -H 'Content-Type: application/json' \
+  -d '{"label": "my-session", "session_digest": "3dedad9d832949e2"}'
+```
+
+Saves must happen while the model is loaded and the engine still retains that session
+(its retention window is bounded by the card's `--checkpoint-sessions`); a 400 means the
+model was evicted, and a 409 lists the sessions the engine does retain instead.
+
 #### `POST /v1/models/{model_id}/state/load`
 
 ```bash

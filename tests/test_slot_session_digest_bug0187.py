@@ -129,7 +129,8 @@ async def test_unresolvable_digest_refuses_instead_of_falling_back_to_slot_zero(
     assert client.post_calls == []
 
 
-async def test_slot_listing_failure_refuses_instead_of_guessing(mgr):
+async def test_slot_listing_failure_is_retryable_not_session_loss(mgr):
+    """An unreadable catalog is a 503 retry, not a 409 'your session is gone' (BUG_0024)."""
     client = _FakeClient(get=[_Resp(404, text='not found')], post=[_Resp(200)])
     mgr.client = client
     path = mgr.save_state_dir / 'm.gguf.default.bin'
@@ -138,7 +139,77 @@ async def test_slot_listing_failure_refuses_instead_of_guessing(mgr):
         await mgr._perform_slot_action(
             'save', 19500, path, model_id='m.gguf', session_digest='mine')
 
+    assert exc.value.code == 'slot_listing_unavailable'
+    assert exc.value.status_code == 503
+    assert client.post_calls == []
+
+
+async def test_malformed_slot_listing_is_retryable_not_session_loss(mgr):
+    client = _FakeClient(get=[_Resp(payload={'slots': []})], post=[_Resp(200)])
+    mgr.client = client
+    path = mgr.save_state_dir / 'm.gguf.default.bin'
+
+    with pytest.raises(server.EngineSlotError) as exc:
+        await mgr._perform_slot_action(
+            'save', 19500, path, model_id='m.gguf', session_digest='mine')
+
+    assert exc.value.code == 'slot_listing_unavailable'
+    assert exc.value.status_code == 503
+    assert client.post_calls == []
+
+
+async def test_unresolvable_digest_reports_what_the_engine_retains(mgr):
+    """The refusal names the retained sessions so the caller can see the loss (BUG_0024)."""
+    client = _FakeClient(
+        get=[_Resp(payload=[_slot(0, 'aaaaaaaaaaaa1111'), _slot(1, 'bbbbbbbbbbbb2222')])],
+        post=[_Resp(200)],
+    )
+    mgr.client = client
+    path = mgr.save_state_dir / 'm.gguf.default.bin'
+
+    with pytest.raises(server.EngineSlotError) as exc:
+        await mgr._perform_slot_action(
+            'save', 19500, path, model_id='m.gguf', session_digest='gone')
+
     assert exc.value.code == 'slot_session_mismatch'
+    assert exc.value.status_code == 409
+    assert 'slot 0 session aaaaaaaaaaaa' in exc.value.message
+    assert 'slot 1 session bbbbbbbbbbbb' in exc.value.message
+    assert client.post_calls == []
+
+
+async def test_unresolvable_digest_reports_the_empty_catalog(mgr):
+    client = _FakeClient(get=[_Resp(payload=[])], post=[_Resp(200)])
+    mgr.client = client
+    path = mgr.save_state_dir / 'm.gguf.default.bin'
+
+    with pytest.raises(server.EngineSlotError) as exc:
+        await mgr._perform_slot_action(
+            'save', 19500, path, model_id='m.gguf', session_digest='gone')
+
+    assert 'retained now: none' in exc.value.message
+
+
+async def test_unresolvable_digest_names_the_checkpoint_that_still_carries_it(mgr):
+    """A digest demoted to an earlier checkpoint means 'extended since capture'."""
+    client = _FakeClient(
+        get=[_Resp(payload=[{
+            'id': 2,
+            'retained': True,
+            'session_digest': 'current',
+            'checkpoints': [{'frontier': 100, 'session_digest': 'gone'}],
+        }])],
+        post=[_Resp(200)],
+    )
+    mgr.client = client
+    path = mgr.save_state_dir / 'm.gguf.default.bin'
+
+    with pytest.raises(server.EngineSlotError) as exc:
+        await mgr._perform_slot_action(
+            'save', 19500, path, model_id='m.gguf', session_digest='gone')
+
+    assert exc.value.code == 'slot_session_mismatch'
+    assert 'still a checkpoint of slot 2' in exc.value.message
     assert client.post_calls == []
 
 
