@@ -3,7 +3,7 @@
 **Status:** FIXED (autoloader side)
 **Filed:** 2026-11-18
 **Fixed:** 2026-11-19
-**Commit:** see `git log -- .bug_tracker/fixed/BUG_0024_*`
+**Commit:** `ba03246` (fix) + this entry
 **Found in:** autoloader log, 2026-11-18 14:11:07 and 14:22:20–14:25:16 (park / save-all rounds)
 **Severity:** medium-high (silent KV-state regression at park: `Security_guard` re-saves are refused and both warm compressors are never snapshotted → cold start)
 **Component:** `server.py` (`_resolve_session_slot`, `_describe_slot_inventory`, `_digest_checkpoint_cells`, `save_state`) — the BUG_0187 digest guard and the save error taxonomy
