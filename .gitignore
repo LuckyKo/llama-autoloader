@@ -72,3 +72,11 @@ models_list.json
 # machine-specific engine config paths, so they are per-install runtime data)
 strata_cards/
 engine_cards/
+
+# Agent memory / lessons (per-session agent output, not part of the source tree)
+.agent_lessons/
+
+# Bug tracker entries (per-session agent output, not part of the source tree);
+# the README stays tracked as the tracker's index/legend
+.bug_tracker/*
+!.bug_tracker/README.txt
