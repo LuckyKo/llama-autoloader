@@ -34,7 +34,7 @@ engines:
     label: Strata
     min_free_vram_flag: --min-free-vram-mib
     ready_timeout_seconds: 600
-    serve_script: N:/work/WD/Strata/serve/server.py
+    serve_script: N:/work/WD/Strata/terminal/serve/server.py
   ninfer:
     argv:
     - N:/work/stuff/Beta/llama-autoloader/backends/ninfer-win-x86_64-nvidia-cuda13.4-120a-custom-5bbae8df/ninfer-serve.exe
