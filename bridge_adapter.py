@@ -127,6 +127,24 @@ def _launch_bridge(mgr, cfg, engine_name: str, model_id: str, port: int):
     if not argv_template:
         raise ValueError(f"engines.{engine_name}.argv is required (no default; each engine supplies its own launch template)")
     argv = _expand(argv_template, tokens)
+    # Per-card backend override. Like llama.cpp resolve_binary Priority 1 (a backend DIR
+    # name), but it HARD-FAILS on a missing dir instead of silently falling back: a bridge
+    # engine has no safe default, so launching the wrong exe is worse than a clean error.
+    # The exe NAME is inherited from the global argv[0] basename (single source of truth —
+    # do NOT hardcode an exe name here).
+    if getattr(cfg, "backend", None):
+        exe_name = os.path.basename(str(argv[0]))
+        b_dir = Path(mgr.backends_dir) / cfg.backend
+        candidate = b_dir / exe_name
+        if not candidate.exists():
+            candidate = b_dir / exe_name.removesuffix(".exe")
+        if candidate.exists():
+            argv[0] = str(candidate)
+        else:
+            raise ValueError(
+                f"Card backend '{cfg.backend}' not found under {b_dir} "
+                f"(expected exe '{exe_name}')"
+            )
     if cfg.min_free_vram_mib and spec.get("min_free_vram_flag"):
         argv += [spec["min_free_vram_flag"], str(cfg.min_free_vram_mib)]
     argv += list(cfg.extra_args)

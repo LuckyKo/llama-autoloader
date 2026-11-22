@@ -32,7 +32,7 @@ import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import (Any, Callable, Dict, Iterator, List, Optional, Set, Tuple)
+from typing import (Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple)
 
 import httpx
 import psutil
@@ -1610,20 +1610,60 @@ class ModelManager:
         # bridge engine must never block llama boot. See ModelManager._validate_engines.
 
     # ---------------- backend discovery & resolution ----------------
-    def list_backends(self) -> List[Dict[str, Any]]:
+    def list_backends(
+        self, exe_names: Sequence[str] = ("llama-server.exe", "llama-server"),
+    ) -> List[Dict[str, Any]]:
+        """List backend build folders that contain one of ``exe_names``.
+
+        ``exe_names`` is tried in order and the FIRST existing file wins, so a folder
+        holding both ``x.exe`` and ``x`` reports the ``.exe`` path. The default keeps the
+        historical llama.cpp-only behaviour; callers pass an engine's exe names (e.g.
+        ninfer's ``("ninfer-serve.exe", "ninfer-serve")``) to enumerate the folders that
+        engine can actually run.
+        """
         out = []
         if self.backends_dir.exists() and self.backends_dir.is_dir():
             for p in sorted(self.backends_dir.iterdir()):
                 if p.is_dir():
-                    exe = p / "llama-server.exe"
-                    if not exe.exists():
-                        exe = p / "llama-server"
-                    if exe.exists():
-                        out.append({
-                            "id": p.name,
-                            "name": p.name,
-                            "path": str(exe),
-                        })
+                    for name in exe_names:
+                        exe = p / name
+                        if exe.exists():
+                            out.append({
+                                "id": p.name,
+                                "name": p.name,
+                                "path": str(exe),
+                            })
+                            break
+        return out
+
+    def _engine_backends(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Per-engine backend lists for the WebUI's per-card selectors.
+
+        For each engine the exe name to look for is derived from its ``argv[0]`` basename
+        (single source of truth — never hardcoded per engine) and the folders under
+        ``backends_dir`` containing it are listed. Engines whose ``argv[0]`` is a template
+        token (e.g. ``{interpreter}``) or empty yield an empty list — they have no
+        backend-folder concept, so their per-card selector shows only the default.
+
+        Defensive: a malformed engine entry (non-list ``argv``, blank ``argv[0]``) is
+        skipped rather than crashing, because this runs on every ``/v1/status`` refresh,
+        outside the launch path's clean-400 handling.
+        """
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        for eng, spec in self.engines.items():
+            if not isinstance(spec, dict):
+                continue
+            argv = spec.get("argv")
+            if not isinstance(argv, list) or not argv:
+                continue
+            argv0 = str(argv[0])
+            if not argv0.strip():
+                continue
+            exe_name = os.path.basename(argv0)
+            if not exe_name:
+                continue
+            alt = exe_name.removesuffix(".exe")
+            out[eng] = self.list_backends([exe_name, alt])
         return out
 
     def resolve_binary(self, model_cfg: Optional[ModelConfig] = None) -> str:
@@ -3768,7 +3808,13 @@ class ModelManager:
                         raise HTTPException(400, f"Engine config file missing for "
                                                 f"'{cfg.engine}': {cfg.engine_config}")
                     artifact = Path(cfg.engine_config)
-                    argv, cwd, env = _launch_bridge(self, cfg, cfg.engine, model_id, port)
+                    try:
+                        argv, cwd, env = _launch_bridge(self, cfg, cfg.engine, model_id, port)
+                    except ValueError as e:
+                        # A bridge launch misconfiguration (missing per-card backend dir,
+                        # unknown template token, or no argv template) is user-facing config
+                        # error → a clean 400, never a traceback (see the intent note above).
+                        raise HTTPException(400, str(e)) from e
                 else:
                     artifact = self.gguf_paths[model_id]
                     argv, cwd, env = _launch_llama(self, cfg, model_id, artifact, port)
@@ -5579,6 +5625,8 @@ class ModelManager:
         # method bodies are left untouched; this is their ONLY caller, so nothing else
         # needs to change and there is no "coroutine never awaited" risk.
         backends = self.list_backends()
+        # Per-engine backend lists for the WebUI's per-card selectors (see _engine_backends).
+        engine_backends = self._engine_backends()
         async with self._lock:
             loaded_snap = list(self.loaded.items())
             total = len(self.models)
@@ -5610,6 +5658,7 @@ class ModelManager:
                 "binary": self.resolve_binary(None),
                 "selected_backend": self.selected_backend,
                 "backends": backends,
+                "engine_backends": engine_backends,
             },
             "gpus": gpus,
             "hardware": hardware,

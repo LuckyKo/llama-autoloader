@@ -829,29 +829,51 @@ async function handleAction(id, act, btn) {
   }
 }
 
+// Backend options for the per-card (edit-modal) selector. llama.cpp cards (no
+// `engine`, or `engine === 'llama'`) use the global llama.cpp backend list; bridge
+// cards use the engine-specific list the server publishes as launcher.engine_backends
+// (e.g. the folders containing ninfer-serve.exe). Empty list => no per-card choices.
+function backendOptionsForEngine(st, engine) {
+  if (!engine || engine === 'llama') {
+    return (st && st.launcher && st.launcher.backends) || [];
+  }
+  const perEngine = (st && st.launcher && st.launcher.engine_backends) || {};
+  return perEngine[engine] || [];
+}
+
+// Rebuild the edit-modal `f-backend` options for `engine`, preserving the current
+// selection when it still exists. Called on status refresh AND on modal open (so the
+// saved value is applied against the right engine's options).
+function renderEditBackendSelect(st, engine) {
+  const fSel = $('f-backend');
+  if (!fSel) return;
+  const prev = fSel.value;
+  let fHtml = '<option value="">(Use Global Default)</option>';
+  backendOptionsForEngine(st, engine).forEach(b => {
+    fHtml += `<option value="${esc(b.id)}">${esc(b.name)}</option>`;
+  });
+  fSel.innerHTML = fHtml;
+  if (prev) fSel.value = prev;
+}
+
 function renderBackendSelectors(st) {
   const backends = (st.launcher && st.launcher.backends) || [];
   const selected = (st.launcher && st.launcher.selected_backend) || "";
 
   const gSel = $('global-backend-select');
-  const fSel = $('f-backend');
 
   let gHtml = '<option value="">System Default</option>';
-  let fHtml = '<option value="">(Use Global Default)</option>';
-
   backends.forEach(b => {
     gHtml += `<option value="${esc(b.id)}">${esc(b.name)}</option>`;
-    fHtml += `<option value="${esc(b.id)}">${esc(b.name)}</option>`;
   });
 
   gSel.innerHTML = gHtml;
   gSel.value = selected;
 
-  // Always rebuild the edit-modal backend select so its options stay fresh
-  // (openEditModal only sets .value on these options and never rebuilds them).
-  const fVal = fSel.value;
-  fSel.innerHTML = fHtml;
-  if (fVal) fSel.value = fVal;
+  // Always rebuild the edit-modal backend select so its options stay fresh against the
+  // engine of the card currently open (openEditModal only sets .value, never options).
+  const editing = editingId ? modelsCache.find(x => x.id === editingId) : null;
+  renderEditBackendSelect(st, editing && editing.engine);
 }
 
 $('global-backend-select').onchange = async (ev) => {
@@ -895,6 +917,9 @@ function openEditModal(id) {
   $('f-artifact-hint').style.display = 'none';
   $('f-name').value = m.name || '';
   $('f-desc').value = m.description || '';
+  // Rebuild this card's engine-specific backend options BEFORE applying the saved
+  // value, otherwise m.backend won't resolve against the (possibly llama.cpp) options.
+  renderEditBackendSelect(statusCache, m.engine);
   $('f-backend').value = m.backend || '';
   $('f-args').value = m.args || '';
   $('f-ctx').value = m.ctx_size !== undefined && m.ctx_size !== null ? m.ctx_size : '';
@@ -976,9 +1001,10 @@ $('modal-save').onclick = async () => {
     else body.engine_config = $('f-engine-config').value.trim();
     body.min_free_vram_mib = parseInt($('f-min-free-vram-mib').value, 10) || 0;
     body.extra_args = $('f-extra-args').value.split(/\s+/).filter(Boolean);
-    // Llama-only keys must not leak into a bridge card file.
+    // Llama-only keys must not leak into a bridge card file. `backend` is shared: a
+    // bridge card may set it to pick its own engine backend dir (see bridge_adapter).
     ['ctx_size', 'n_gpu_layers', 'estimated_vram_mb', 'args', 'mmproj_file',
-     'use_mmproj', 'backend', 'auto_save_state'].forEach(k => delete body[k]);
+     'use_mmproj', 'auto_save_state'].forEach(k => delete body[k]);
   } else if (currentModel && currentModel.max_ctx_size && body.ctx_size > currentModel.max_ctx_size) {
     body.ctx_size = currentModel.max_ctx_size;
     showToast(`Capped ctx_size to model max (${currentModel.max_ctx_size.toLocaleString()})`, 'info');

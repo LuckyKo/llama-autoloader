@@ -872,6 +872,148 @@ def test_launch_bridge_artifact_token(tmp_path):
     assert env is None   # no env_scrub → the child inherits the parent env
 
 
+# ---------------------------------------------------------------------------
+# _launch_bridge: per-card backend (exe) override
+# ---------------------------------------------------------------------------
+
+def _ninfer_backend_manager(tmp_path):
+    """ModelManager with a NInfer-style engine whose argv[0] is a literal exe, plus a
+    ``backends_dir`` holding two folders each containing ``ninfer-serve.exe``.
+
+    Mirrors ``test_launch_bridge_artifact_token`` (derive_config off, {artifact} token)
+    so the override tests exercise the real launch path; only argv[0] is under test.
+    Returns ``(mgr, artifact_path)``.
+    """
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    engine_dir = tmp_path / "ninfer"; engine_dir.mkdir()
+    art = str(engine_dir / "model-a.ninfer")
+    _write_engine_config(engine_dir, "model-a", {"artifact": art})
+    mgr = _manager_with_engines({
+        "ninfer": {
+            "enabled": True, "label": "NInfer", "config_key": "artifact",
+            "derive_config": False,
+            "argv": ["ninfer-serve.exe", "{artifact}", "--port", "{port}"],
+            "configs_dir": str(engine_dir),
+        },
+    }, models_dir)
+    mgr.scan()
+    # Isolate backend discovery from the repo's real ./backends directory.
+    backends = tmp_path / "backends"
+    for name in ("b-dir-a", "b-dir-b"):
+        d = backends / name
+        d.mkdir(parents=True)
+        (d / "ninfer-serve.exe").write_bytes(b"")
+    mgr.backends_dir = backends
+    return mgr, art
+
+
+def test_launch_bridge_backend_override_rewrites_argv0(tmp_path):
+    """cfg.backend rewrites argv[0] to the per-card exe; the exe NAME is inherited from
+    the global template's argv[0] basename (single source of truth). argv[1:] unchanged."""
+    mgr, art = _ninfer_backend_manager(tmp_path)
+    card = mgr.models["model-a"]
+    card.backend = "b-dir-a"
+
+    argv, cwd, env = _launch_bridge(mgr, card, "ninfer", "model-a", 9400)
+    expected_exe = str(mgr.backends_dir / "b-dir-a" / "ninfer-serve.exe")
+    assert argv == [expected_exe, art, "--port", "9400"]
+
+
+def test_launch_bridge_backend_override_empty_is_global(tmp_path):
+    """No backend override (the default) → argv[0] stays the global template exe, exactly
+    as before this feature (backward compatibility for existing NInfer cards)."""
+    mgr, art = _ninfer_backend_manager(tmp_path)
+    card = mgr.models["model-a"]
+    card.backend = ""
+
+    argv, cwd, env = _launch_bridge(mgr, card, "ninfer", "model-a", 9401)
+    assert argv == ["ninfer-serve.exe", art, "--port", "9401"]
+
+
+def test_launch_bridge_backend_override_missing_dir_raises(tmp_path):
+    """A backend dir that does not contain the engine exe fails loudly rather than
+    silently launching the global exe (a silent fallback would run the wrong binary)."""
+    mgr, art = _ninfer_backend_manager(tmp_path)
+    card = mgr.models["model-a"]
+    card.backend = "no-such-backend"
+
+    with pytest.raises(ValueError) as exc:
+        _launch_bridge(mgr, card, "ninfer", "model-a", 9402)
+    msg = str(exc.value)
+    assert "no-such-backend" in msg
+    assert "ninfer-serve.exe" in msg
+
+
+def test_launch_bridge_backend_override_falls_back_to_no_exe_suffix(tmp_path):
+    """A folder holding the bare exe (``ninfer-serve``, no ``.exe``) is also accepted,
+    matching resolve_binary's Windows/unix exe-name fallback."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    engine_dir = tmp_path / "ninfer"; engine_dir.mkdir()
+    art = str(engine_dir / "model-a.ninfer")
+    _write_engine_config(engine_dir, "model-a", {"artifact": art})
+    mgr = _manager_with_engines({
+        "ninfer": {
+            "enabled": True, "label": "NInfer", "config_key": "artifact",
+            "derive_config": False,
+            "argv": ["ninfer-serve.exe", "{artifact}", "--port", "{port}"],
+            "configs_dir": str(engine_dir),
+        },
+    }, models_dir)
+    mgr.scan()
+    backends = tmp_path / "backends"
+    d = backends / "linux-dir"; d.mkdir(parents=True)
+    (d / "ninfer-serve").write_bytes(b"")   # bare exe, no .exe
+    mgr.backends_dir = backends
+    card = mgr.models["model-a"]
+    card.backend = "linux-dir"
+
+    argv, cwd, env = _launch_bridge(mgr, card, "ninfer", "model-a", 9403)
+    assert argv[0] == str(mgr.backends_dir / "linux-dir" / "ninfer-serve")
+
+
+def test_list_backends_is_parameterized_by_exe_names(tmp_path):
+    """list_backends filters by exe name so the llama.cpp (default) and NInfer listings
+    are independent: each engine sees only the folders it can actually run."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    mgr = _manager_with_engines({}, models_dir)
+    backends = tmp_path / "backends"
+    d1 = backends / "llama-dir"; d1.mkdir(parents=True)
+    (d1 / "llama-server.exe").write_bytes(b"")
+    d2 = backends / "ninfer-dir"; d2.mkdir(parents=True)
+    (d2 / "ninfer-serve.exe").write_bytes(b"")
+    (backends / "empty-dir").mkdir(parents=True)        # no exe → never listed
+    mgr.backends_dir = backends
+
+    llama = [b["id"] for b in mgr.list_backends()]        # default exe_names
+    assert llama == ["llama-dir"]
+
+    ninfer = [b["id"] for b in mgr.list_backends(["ninfer-serve.exe", "ninfer-serve"])]
+    assert ninfer == ["ninfer-dir"]
+
+
+def test_engine_backends_are_derived_per_engine(tmp_path):
+    """_engine_backends() lists, per engine, the folders matching that engine's argv[0]
+    basename. The status payload publishes this as launcher.engine_backends, so a card's
+    per-card selector shows only the backends its own engine can run."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    mgr = _manager_with_engines({
+        "ninfer": {"enabled": True, "label": "NInfer", "config_key": "artifact",
+                   "derive_config": False,
+                   "argv": ["N:/fake/ninfer-win-A/ninfer-serve.exe", "{artifact}", "--port", "{port}"]},
+        "strata": {"enabled": True, "label": "Strata", "config_key": "exe",
+                   "derive_config": False,
+                   "argv": ["{interpreter}", "serve.py", "--port", "{port}"]},
+    }, models_dir)
+    backends = tmp_path / "backends"
+    d = backends / "ninfer-win-A"; d.mkdir(parents=True); (d / "ninfer-serve.exe").write_bytes(b"")
+    d = backends / "llama-A"; d.mkdir(parents=True); (d / "llama-server.exe").write_bytes(b"")
+    mgr.backends_dir = backends
+
+    eb = mgr._engine_backends()
+    assert [b["id"] for b in eb["ninfer"]] == ["ninfer-win-A"]     # only ninfer-serve.exe dirs
+    assert eb["strata"] == []                                      # token argv[0] → no folders
+
+
 def test_ready_timeout_for_bridge_card(tmp_path):
     """D4: one helper, both copies agree — engine value for bridge, 120s for llama."""
     from tcp_forwarder import _JIT_LOAD_TIMEOUT
