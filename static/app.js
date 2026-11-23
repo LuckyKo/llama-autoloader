@@ -1464,6 +1464,7 @@ async function loadSettings() {
     $('s-ram-headroom').value = s.ram_headroom_mb ?? '';
     $('s-save-state-max-keep').value = s.save_state_max_keep ?? '';
     $('s-save-state-max-bytes').value = s.save_state_max_bytes != null ? s.save_state_max_bytes / GiB : '';
+    $('s-save-state-max-age-days').value = s.save_state_max_age_days != null ? s.save_state_max_age_days : '';
     $('s-poll').value = s.poll_interval_seconds ?? '';
     $('s-base-port').value = s.base_port ?? '';
     $('s-default-args').value = s.default_args || '';
@@ -1485,6 +1486,8 @@ async function saveSettings() {
   const saveStateMaxKeep = Number($('s-save-state-max-keep').value);
   const saveStateMaxBytesRaw = $('s-save-state-max-bytes').value;
   const saveStateMaxBytesGiB = Number(saveStateMaxBytesRaw);
+  const saveStateMaxAgeDaysRaw = $('s-save-state-max-age-days').value;
+  const saveStateMaxAgeDays = Number(saveStateMaxAgeDaysRaw);
   const poll = Number($('s-poll').value);
   const basePort = Number($('s-base-port').value);
 
@@ -1512,6 +1515,10 @@ async function saveSettings() {
     showToast('Max state disk must be a number ≥ 0 GiB (0 = off)', 'error');
     return;
   }
+  if (saveStateMaxAgeDaysRaw !== '' && (isNaN(saveStateMaxAgeDays) || saveStateMaxAgeDays < 0 || !Number.isInteger(saveStateMaxAgeDays))) {
+    showToast('Max state age must be an integer ≥ 0 days (0 = off)', 'error');
+    return;
+  }
   if (isNaN(poll) || poll <= 0) {
     showToast('Poll interval must be a positive number', 'error');
     return;
@@ -1535,6 +1542,9 @@ async function saveSettings() {
   };
   if (saveStateMaxBytesRaw !== '') {
     body.save_state_max_bytes = Math.round(saveStateMaxBytesGiB * GiB);
+  }
+  if (saveStateMaxAgeDaysRaw !== '') {
+    body.save_state_max_age_days = Math.trunc(saveStateMaxAgeDays);
   }
   try {
     await apiJSON('/v1/settings', {

@@ -781,6 +781,166 @@ class TestStateBudget:
         assert keep.exists()
         assert self._remaining_bins(d) == ["orphan-gone.gguf.a.bin"]
 
+    # ---- BUG_0025: age axis + periodic sweep. These drive save_state_max_age_days
+    # directly (mirroring how the byte tests drive save_state_max_bytes). model-c.gguf
+    # is registered by the manager fixture (so it has a newest-per-model floor);
+    # "orphan-gone.gguf" is NOT registered (so its files are orphans with no floor).
+
+    @pytest.mark.asyncio
+    async def test_age_axis_evicts_old_when_under_cap(self, manager, tmp_path):
+        # Byte cap huge (byte axis never fires); age window 7d. Only the 10-day-old
+        # file is over-age; the 3d and 1d files are within the window and survive.
+        d = self._isolate_states(manager, tmp_path)
+        now = time.time()
+        DAY = 86400.0
+        self._write_state(d, "model-c.gguf.old.bin", 100, now - 10 * DAY)
+        self._write_state(d, "model-c.gguf.mid.bin", 100, now - 3 * DAY)
+        self._write_state(d, "model-c.gguf.new.bin", 100, now - 1 * DAY)
+        manager.save_state_max_bytes = 10_000_000_000
+        manager.save_state_max_age_days = 7
+        await manager._enforce_state_budget()
+        assert self._remaining_bins(d) == [
+            "model-c.gguf.mid.bin", "model-c.gguf.new.bin",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_age_axis_floor_newest_per_model(self, manager, tmp_path):
+        # All three files are over the 7d window, but the newest per KNOWN model is
+        # floored, so it survives while the two older ones are reclaimed.
+        d = self._isolate_states(manager, tmp_path)
+        now = time.time()
+        DAY = 86400.0
+        self._write_state(d, "model-c.gguf.old.bin", 100, now - 10 * DAY)
+        self._write_state(d, "model-c.gguf.mid.bin", 100, now - 9 * DAY)
+        self._write_state(d, "model-c.gguf.new.bin", 100, now - 8 * DAY)
+        manager.save_state_max_bytes = 10_000_000_000
+        manager.save_state_max_age_days = 7
+        await manager._enforce_state_budget()
+        assert self._remaining_bins(d) == ["model-c.gguf.new.bin"]
+
+    @pytest.mark.asyncio
+    async def test_age_axis_zero_disables(self, manager, tmp_path):
+        # save_state_max_age_days = 0 disables the age axis; byte cap huge. Week-old
+        # files must all survive (this is the old lazy byte-only behaviour).
+        d = self._isolate_states(manager, tmp_path)
+        now = time.time()
+        DAY = 86400.0
+        self._write_state(d, "model-c.gguf.old.bin", 100, now - 10 * DAY)
+        self._write_state(d, "model-c.gguf.mid.bin", 100, now - 8 * DAY)
+        self._write_state(d, "model-c.gguf.new.bin", 100, now - 7 * DAY)
+        manager.save_state_max_bytes = 10_000_000_000
+        manager.save_state_max_age_days = 0
+        await manager._enforce_state_budget()
+        assert self._remaining_bins(d) == [
+            "model-c.gguf.mid.bin", "model-c.gguf.new.bin", "model-c.gguf.old.bin",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_both_axes_disabled_noop(self, manager, tmp_path):
+        # Both axes disabled (bytes=0 AND age=0): the early guard returns even though
+        # the files are large and ancient — full no-op.
+        d = self._isolate_states(manager, tmp_path)
+        now = time.time()
+        DAY = 86400.0
+        self._write_state(d, "orphan-gone.gguf.old.bin", 100_000, now - 10 * DAY)
+        self._write_state(d, "orphan-gone.gguf.new.bin", 100_000, now - 9 * DAY)
+        manager.save_state_max_bytes = 0
+        manager.save_state_max_age_days = 0
+        await manager._enforce_state_budget()
+        assert self._remaining_bins(d) == [
+            "orphan-gone.gguf.new.bin", "orphan-gone.gguf.old.bin",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_age_axis_runs_with_byte_cap_off(self, manager, tmp_path):
+        # Headline fix: with the GiB cap OFF (bytes=0) the age axis still rotates.
+        # A 10-day-old orphan (no floor) is reclaimed purely by age.
+        d = self._isolate_states(manager, tmp_path)
+        now = time.time()
+        DAY = 86400.0
+        self._write_state(d, "orphan-gone.gguf.old.bin", 1000, now - 10 * DAY)
+        manager.save_state_max_bytes = 0
+        manager.save_state_max_age_days = 7
+        await manager._enforce_state_budget()
+        assert self._remaining_bins(d) == []
+
+    @pytest.mark.asyncio
+    async def test_axes_compose_byte_after_age(self, manager, tmp_path):
+        # budget 1500 over three 1000B orphans (total 3000), window 7d. The age pass
+        # evicts the 10d file (remaining 3000->2000); the byte pass then evicts the
+        # 3d file (2000 > 1500, remaining 2000->1000); the 1d file breaks (within
+        # window AND now under cap). Demonstrates age-then-byte composition exactly.
+        d = self._isolate_states(manager, tmp_path)
+        now = time.time()
+        DAY = 86400.0
+        self._write_state(d, "orphan-gone.gguf.f1.bin", 1000, now - 10 * DAY)  # age
+        self._write_state(d, "orphan-gone.gguf.f2.bin", 1000, now - 3 * DAY)   # byte
+        self._write_state(d, "orphan-gone.gguf.f3.bin", 1000, now - 1 * DAY)   # survives
+        manager.save_state_max_bytes = 1500
+        manager.save_state_max_age_days = 7
+        await manager._enforce_state_budget()
+        assert self._remaining_bins(d) == ["orphan-gone.gguf.f3.bin"]
+
+    @pytest.mark.asyncio
+    async def test_keep_path_survives_age_axis(self, manager, tmp_path):
+        # keep_path is over-age AND sorts first: it must be skipped BEFORE the age
+        # decision, so the next over-age orphan is evicted instead.
+        d = self._isolate_states(manager, tmp_path)
+        now = time.time()
+        DAY = 86400.0
+        keep = self._write_state(d, "orphan-gone.gguf.keep.bin", 1000, now - 11 * DAY)
+        self._write_state(d, "orphan-gone.gguf.gone.bin", 1000, now - 10 * DAY)
+        manager.save_state_max_bytes = 10_000_000_000
+        manager.save_state_max_age_days = 7
+        await manager._enforce_state_budget(keep_path=keep)
+        assert keep.exists()
+        assert self._remaining_bins(d) == ["orphan-gone.gguf.keep.bin"]
+
+    @pytest.mark.asyncio
+    async def test_zero_mtime_treated_as_old(self, manager, tmp_path):
+        # A file with mtime == 0.0 (epoch) is strictly older than any positive cutoff,
+        # so the age axis treats it as ancient and evicts it (it is not the newest).
+        d = self._isolate_states(manager, tmp_path)
+        now = time.time()
+        DAY = 86400.0
+        self._write_state(d, "model-c.gguf.ancient.bin", 100, 0.0)         # epoch
+        self._write_state(d, "model-c.gguf.recent.bin", 100, now - 1 * DAY)  # within window & newest
+        manager.save_state_max_bytes = 10_000_000_000
+        manager.save_state_max_age_days = 7
+        await manager._enforce_state_budget()
+        assert self._remaining_bins(d) == ["model-c.gguf.recent.bin"]
+
+    @pytest.mark.asyncio
+    async def test_orphan_over_age_evicted_no_floor(self, manager, tmp_path):
+        # Byte cap huge (byte axis never fires); a single over-age orphan has no floor
+        # and is reclaimed by the age axis alone.
+        d = self._isolate_states(manager, tmp_path)
+        now = time.time()
+        DAY = 86400.0
+        self._write_state(d, "orphan-gone.gguf.old.bin", 1000, now - 30 * DAY)
+        manager.save_state_max_bytes = 10_000_000_000
+        manager.save_state_max_age_days = 7
+        await manager._enforce_state_budget()
+        assert self._remaining_bins(d) == []
+
+    @pytest.mark.asyncio
+    async def test_sweep_task_calls_enforce(self, manager, monkeypatch):
+        # The periodic sweep is a thin caller of the single eviction helper. Record
+        # invocations of _enforce_state_budget and drive one loop iteration of
+        # state_sweep with a tiny interval, then cancel.
+        calls = []
+        async def fake_enforce(keep_path=None):
+            calls.append(keep_path)
+        monkeypatch.setattr(manager, "_enforce_state_budget", fake_enforce)
+        monkeypatch.setattr(server, "_DEFAULT_STATE_SWEEP_INTERVAL_S", 0.01)
+        manager._stop = False
+        task = asyncio.create_task(manager.state_sweep())
+        await asyncio.sleep(0.2)  # allow at least one sleep-then-work iteration
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert len(calls) >= 1
+        assert calls[0] is None  # periodic sweep passes no keep_path
+
 
 # ---------------------------------------------------------------------------
 # _evict_lru_if_needed()

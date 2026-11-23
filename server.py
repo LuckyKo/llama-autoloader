@@ -928,6 +928,17 @@ STATE_TEMP_MAX_AGE_S = 3600.0
 # bound total disk usage when many models each sit below their keep-N.
 _DEFAULT_STATE_MAX_BYTES = 8 * 1024**3
 
+# Default age window (in days) for state rotation (models.save_state_max_age_days).
+# 0 disables the age axis; >0 evicts any non-floored state strictly older than the
+# window, independent of the byte cap above. This is the second, independent eviction
+# axis folded into _enforce_state_budget (see BUG_0025).
+_DEFAULT_STATE_MAX_AGE_DAYS = 0
+
+# Periodic state-rotation sweep cadence, in seconds. This is a housekeeping cadence,
+# NOT a user policy knob (the user-facing policy is save_state_max_age_days itself), so
+# it stays a module constant rather than a config seam.
+_DEFAULT_STATE_SWEEP_INTERVAL_S = 3600.0
+
 # Admission tolerance when a load misses the free-memory test by a hair AFTER every
 # evictable resident is gone: headroom plus a coarse system-delta profile commonly
 # leave a single-digit-to-tens-of-MB gap (e.g. 9MB on a 16GB card) even though the
@@ -1293,6 +1304,7 @@ class ModelManager:
             vram_cfg.get("marginal_shortfall_mb", _DEFAULT_VRAM_MARGINAL_SHORTFALL_MB))
         self.save_state_max_keep = cfg["models"].get("save_state_max_keep", 5)
         self.save_state_max_bytes = cfg["models"].get("save_state_max_bytes", _DEFAULT_STATE_MAX_BYTES)
+        self.save_state_max_age_days = cfg["models"].get("save_state_max_age_days", _DEFAULT_STATE_MAX_AGE_DAYS)
         self.default_auto_save_state = cfg["models"].get("auto_save_state", False)
         self.binary = cfg["llama_server"]["binary"]
         self.backends_dir = Path(cfg["llama_server"].get("backends_dir", "./backends")).resolve()
@@ -1592,6 +1604,12 @@ class ModelManager:
         save_state_max_bytes = models.get("save_state_max_bytes", _DEFAULT_STATE_MAX_BYTES)
         if isinstance(save_state_max_bytes, bool) or not isinstance(save_state_max_bytes, int) or save_state_max_bytes < 0:
             raise ValueError(f"Config 'models.save_state_max_bytes' must be an int >= 0 (0 = disabled), got {save_state_max_bytes!r}")
+        # Same GUARDED bool-aware form as save_state_max_bytes above: 0 is a valid
+        # "age axis disabled" value, so a bool (True would read as a 1-day window) must
+        # be rejected rather than silently accepted.
+        save_state_max_age_days = models.get("save_state_max_age_days", _DEFAULT_STATE_MAX_AGE_DAYS)
+        if isinstance(save_state_max_age_days, bool) or not isinstance(save_state_max_age_days, int) or save_state_max_age_days < 0:
+            raise ValueError(f"Config 'models.save_state_max_age_days' must be an int >= 0 (0 = disabled), got {save_state_max_age_days!r}")
 
         # gpu section
         gpu = cfg.get("gpu", {})
@@ -5457,32 +5475,47 @@ class ModelManager:
         return [p for p in self._iter_all_state_files() if p.name.startswith(prefix)]
 
     async def _enforce_state_budget(self, keep_path: Optional[Path] = None) -> None:
-        """Enforce the global slot-state disk budget (models.save_state_max_bytes).
+        """Enforce the global slot-state disk rotation policy (two independent axes).
 
         Unlike _cleanup_old_states (per-model COUNT cap), this is a cross-model
-        BYTE budget: it sums EVERY state file in the dir — files owned by a
-        registered model AND ORPHANS (files whose model was renamed/removed or
-        whose id CASE drifted, so no registered owner matches them) — and, only
-        when the total exceeds the cap, deletes oldest-first (by mtime) until
-        back under budget. Counting orphans is essential: without them the
-        counted total can sit UNDER the budget while real disk usage is far over
-        it, and nothing is ever evicted. Floor = 1 newest file per KNOWN model,
-        so a plausible restore target always survives per model; ORPHANS have
-        NO floor (always evictable, oldest-first) so a renamed model's stale
-        files get reclaimed. ``keep_path`` (the file just written) is never
-        evicted. Lazy: does nothing when already at/under budget. A
-        ``save_state_max_bytes`` of 0 disables the feature entirely.
+        policy that sums EVERY state file in the dir — files owned by a registered
+        model AND ORPHANS (files whose model was renamed/removed or whose id CASE
+        drifted, so no registered owner matches them) — and evicts OLDEST-FIRST (by
+        mtime) per either of two independent axes:
 
-        Accepted tradeoff (documented in the plan): under sustained disk pressure
-        a non-newest labeled state CAN be evicted, so a later explicit
-        load_state() of that label returns HTTP 500 — the same category as the
-        pre-existing keep-N recency policy, which already evicts by mtime. The
-        auto-restore path is safe (its exists-guard degrades to a fresh start).
-        The user controls the cap; raise it to avoid evictions.
+        - Byte cap (models.save_state_max_bytes): evict until the running total is
+          back under the cap. A value of 0 disables this axis.
+        - Age window (models.save_state_max_age_days): evict any file strictly older
+          than the window. A value of 0 disables this axis.
+
+        Counting orphans is essential: without them the counted total can sit UNDER
+        the budget while real disk usage is far over it, and nothing is ever evicted.
+        Floor = 1 newest file per KNOWN model, so a plausible restore target always
+        survives per model; the floors apply to BOTH axes (a floored file is never
+        evicted even if over-age). ORPHANS have NO floor (always evictable,
+        oldest-first) so a renamed model's stale files get reclaimed. ``keep_path``
+        (the file just written) is never evicted. When BOTH axes are disabled the
+        function returns immediately; otherwise the walk runs even when already under
+        the byte cap, so the age axis still rotates old states (the headline fix for
+        BUG_0025, where a week-old file survived forever with the GiB cap off).
+
+        Accepted tradeoff (documented in the plan): under either axis a non-newest
+        labeled state CAN be evicted, so a later explicit load_state() of that label
+        returns HTTP 500 — the same category as the pre-existing keep-N recency
+        policy, which already evicts by mtime. The auto-restore path is safe (its
+        exists-guard degrades to a fresh start). The user controls both windows.
         """
         budget = self.save_state_max_bytes
-        if budget is None or budget <= 0:
-            return
+        byte_enabled = budget is not None and budget > 0
+        max_age_days = self.save_state_max_age_days
+        age_enabled = max_age_days is not None and max_age_days > 0
+        if not byte_enabled and not age_enabled:
+            return  # both axes disabled: nothing to do
+        # Age cutoff in epoch seconds; None when the age axis is disabled.
+        age_cutoff = (time.time() - max_age_days * 86400.0) if age_enabled else None
+        # Display-only: budget may be None/0 (byte axis off) yet age evictions still
+        # log a summary, so format it here once rather than guarding at every log site.
+        budget_gib = f"{budget / (1024**3):.2f} GiB" if byte_enabled else "off"
 
         # Gather every known model's state files via the shared helper (single
         # source of truth for prefix matching + scratch exclusion). Snapshot the
@@ -5525,9 +5558,6 @@ class ModelManager:
             sized.append((p, mid_clean, st.st_size, st.st_mtime))
             total += st.st_size
 
-        if total <= budget:
-            return
-
         # Floor: the newest file per KNOWN model is never evictable. ORPHANS
         # (owner None) get NO floor — they are always evictable, oldest-first,
         # which reclaims a renamed/removed model's stale files.
@@ -5543,31 +5573,36 @@ class ModelManager:
         reclaimed = 0
         orphan_reclaimed = 0
         remaining = total
-        for p, mid_clean, size, mtime in sorted(sized, key=lambda t: t[3]):
-            if remaining <= budget:
-                break
+        for p, mid_clean, size, mtime in sorted(sized, key=lambda t: t[3]):  # oldest-first
+            # Floors are applied BEFORE the eviction decision, so they protect a file
+            # from BOTH axes — a floored file is never evicted even if over-age.
             if keep_name is not None and p.name == keep_name:
-                continue  # the file just written by the caller
+                continue  # floor: the file just written by the caller
             if mid_clean is not None and newest_by_model.get(mid_clean, (None, None))[1] == p:
                 continue  # floor: newest for this KNOWN model must survive
+            age_out = age_cutoff is not None and mtime < age_cutoff  # axis A: strictly older than window
+            byte_out = byte_enabled and remaining > budget           # axis B: still over the byte cap
+            if not (age_out or byte_out):
+                break  # this and every newer file are within the window AND we are at/under cap
             try:
                 p.unlink()
             except Exception as e:
-                log.warning(f"Failed to evict state file {p.name} during budget enforcement: {e}")
+                log.warning(f"Failed to evict state file {p.name} during state rotation: {e}")
                 continue
             remaining -= size
             reclaimed += size
             if mid_clean is None:
                 orphan_reclaimed += size
+            reason = "age" if age_out else "budget"
             log.info(
-                f"State budget: evicted {p.name} ({size / (1024 * 1024):.1f} MB) "
-                f"to stay within {budget / (1024**3):.2f} GiB"
+                f"State rotation: evicted {p.name} ({size / (1024 * 1024):.1f} MB, {reason}) "
+                + (f"age>{max_age_days}d" if age_out else f"to stay within {budget_gib}")
             )
         if reclaimed:
             log.info(
-                f"State budget enforcement reclaimed {reclaimed / (1024**3):.2f} GiB "
+                f"State rotation reclaimed {reclaimed / (1024**3):.2f} GiB "
                 f"({orphan_reclaimed / (1024**3):.2f} GiB orphaned) "
-                f"(budget {budget / (1024**3):.2f} GiB, now {remaining / (1024**3):.2f} GiB)"
+                f"(budget {budget_gib}, age {max_age_days}d, now {remaining / (1024**3):.2f} GiB)"
             )
 
     async def _cleanup_old_states(self, model_id_input: str) -> None:
@@ -5750,20 +5785,38 @@ class ModelManager:
                 log.warning(f"idle_reaper error: {e}")
             await asyncio.sleep(10)
 
+    # ---------------- periodic state rotation sweep ----------------
+    async def state_sweep(self) -> None:
+        """Periodic state-file rotation so age/budget eviction happens without a save
+        or a restart. Reuses _enforce_state_budget — the single eviction-decision
+        source (no parallel helper). Sleeps first, so the startup sweep already done in
+        start() provides the immediate boot-time pass. Best-effort."""
+        while not self._stop:
+            await asyncio.sleep(_DEFAULT_STATE_SWEEP_INTERVAL_S)
+            if self._stop:
+                break
+            try:
+                # No keep_path: nothing was just written; nothing is protected as "just saved".
+                await self._enforce_state_budget()
+            except Exception as e:
+                log.warning(f"Periodic state sweep error (non-critical): {e}")
+
     async def start(self) -> None:
         async with self._lock:
             await asyncio.to_thread(self.scan)
         # Reclaim pre-existing slot-state disk usage on boot. The save-path
         # wiring only covers steady state, so a states/ dir already over the
-        # global byte budget from a previous run is never touched otherwise.
-        # Runs after scan() so the model registry is populated (the budget
-        # groups files by known model id). Best-effort: never blocks startup.
+        # global state-rotation policy (byte cap and/or age window) from a
+        # previous run is never touched otherwise. Runs after scan() so the
+        # model registry is populated (the rotation groups files by known model
+        # id). Best-effort: never blocks startup.
         try:
             await self._enforce_state_budget()
         except Exception as e:
             log.debug(f"Startup state budget sweep failed (non-critical): {e}")
         self._bg_task = asyncio.create_task(self.idle_reaper())
         self._status_task: Optional[asyncio.Task] = asyncio.create_task(self._status_cache_updater())
+        self._state_sweep_task: Optional[asyncio.Task] = asyncio.create_task(self.state_sweep())
 
     async def stop(self) -> None:
         self._stop = True
@@ -5774,6 +5827,9 @@ class ModelManager:
         if getattr(self, "_status_task", None):
             self._status_task.cancel()
             bg_tasks.append(self._status_task)
+        if getattr(self, "_state_sweep_task", None):
+            self._state_sweep_task.cancel()
+            bg_tasks.append(self._state_sweep_task)
         if bg_tasks:
             await asyncio.gather(*bg_tasks, return_exceptions=True)
         # Cancel any in-flight loading and dead-backend recovery tasks and wait for them
@@ -6101,6 +6157,7 @@ async def get_settings():
         "ram_headroom_mb": manager.ram_admission_headroom_mb,
         "save_state_max_keep": manager.save_state_max_keep,
         "save_state_max_bytes": manager.save_state_max_bytes,
+        "save_state_max_age_days": manager.save_state_max_age_days,
         "auto_save_state": manager.default_auto_save_state,
         "poll_interval_seconds": manager._poll_interval,
         "base_port": manager.base_port,
@@ -6136,6 +6193,10 @@ async def update_settings(request: Request):
         v = body["save_state_max_bytes"]
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             errors.append("'save_state_max_bytes' must be >= 0 (0 = disabled)")
+    if "save_state_max_age_days" in body:
+        v = body["save_state_max_age_days"]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            errors.append("'save_state_max_age_days' must be >= 0 (0 = disabled)")
     if "poll_interval_seconds" in body:
         v = body["poll_interval_seconds"]
         if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and math.isnan(v)) or v <= 0:
@@ -6191,6 +6252,9 @@ async def update_settings(request: Request):
     if "save_state_max_bytes" in body:
         manager.save_state_max_bytes = body["save_state_max_bytes"]
         changed.append("save_state_max_bytes")
+    if "save_state_max_age_days" in body:
+        manager.save_state_max_age_days = body["save_state_max_age_days"]
+        changed.append("save_state_max_age_days")
     if "auto_save_state" in body:
         manager.default_auto_save_state = body["auto_save_state"]
         changed.append("auto_save_state")
@@ -6227,6 +6291,8 @@ async def update_settings(request: Request):
             cfg["models"]["save_state_max_keep"] = body["save_state_max_keep"]
         if "save_state_max_bytes" in body:
             cfg["models"]["save_state_max_bytes"] = body["save_state_max_bytes"]
+        if "save_state_max_age_days" in body:
+            cfg["models"]["save_state_max_age_days"] = body["save_state_max_age_days"]
         if "auto_save_state" in body:
             cfg["models"]["auto_save_state"] = body["auto_save_state"]
         if "poll_interval_seconds" in body:

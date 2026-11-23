@@ -113,6 +113,7 @@ models:
   save_state_dir: N:/work/stuff/Beta/llama-autoloader/states
   save_state_max_keep: 3
   save_state_max_bytes: 17179869184
+  save_state_max_age_days: 0
   vram:
     enabled: true
     headroom_mb: 512
