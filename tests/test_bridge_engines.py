@@ -971,6 +971,76 @@ def test_launch_bridge_backend_override_falls_back_to_no_exe_suffix(tmp_path):
     assert argv[0] == str(mgr.backends_dir / "linux-dir" / "ninfer-serve")
 
 
+# ---------------------------------------------------------------------------
+# _launch_bridge: per-engine global default backend (header engine selector)
+# ---------------------------------------------------------------------------
+
+def test_engine_selected_backend_separates_llama_and_bridge(tmp_path):
+    """llama.cpp keeps selected_backend; bridge engines read their own map. Unknown
+    engines/empty names fall back to the llama.cpp value (the pre-existing default)."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    mgr = _manager_with_engines({
+        "ninfer": {"enabled": True, "label": "NInfer",
+                   "argv": ["ninfer-serve.exe", "{artifact}"]},
+    }, models_dir)
+    mgr.selected_backend = "llama-global"
+    mgr.engine_selected_backends["ninfer"] = "ninfer-global"
+
+    assert mgr.engine_selected_backend("ninfer") == "ninfer-global"
+    assert mgr.engine_selected_backend("llama") == "llama-global"
+    assert mgr.engine_selected_backend(None) == "llama-global"
+    assert mgr.engine_selected_backend("") == "llama-global"
+    assert mgr.engine_selected_backend("unknown") == ""
+
+
+def test_manager_reads_engine_selected_backends_from_launcher_config(tmp_path):
+    """The map is config-backed (launcher.engine_selected_backends), so a restart keeps
+    each engine's global default."""
+    models_dir = tmp_path / "models"; models_dir.mkdir()
+    cfg = _make_cfg({
+        "models": {"root_dir": str(models_dir), "save_state_dir": str(models_dir / "states")},
+        "launcher": {"engine_selected_backends": {"ninfer": "b-dir-a"}},
+    })
+    mgr = ModelManager(cfg)
+    assert mgr.engine_selected_backend("ninfer") == "b-dir-a"
+
+
+def test_launch_bridge_uses_engine_global_backend_when_card_has_none(tmp_path):
+    """With no card `backend`, the launch uses the engine's header-selected default."""
+    mgr, art = _ninfer_backend_manager(tmp_path)
+    mgr.engine_selected_backends["ninfer"] = "b-dir-b"
+    card = mgr.models["model-a"]
+    card.backend = ""
+
+    argv, cwd, env = _launch_bridge(mgr, card, "ninfer", "model-a", 9410)
+    assert argv == [str(mgr.backends_dir / "b-dir-b" / "ninfer-serve.exe"),
+                    art, "--port", "9410"]
+
+
+def test_launch_bridge_card_backend_beats_engine_global_backend(tmp_path):
+    """A card's own backend still overrides the engine-wide default."""
+    mgr, art = _ninfer_backend_manager(tmp_path)
+    mgr.engine_selected_backends["ninfer"] = "b-dir-b"
+    card = mgr.models["model-a"]
+    card.backend = "b-dir-a"
+
+    argv, cwd, env = _launch_bridge(mgr, card, "ninfer", "model-a", 9411)
+    assert argv[0] == str(mgr.backends_dir / "b-dir-a" / "ninfer-serve.exe")
+
+
+def test_launch_bridge_stale_engine_global_backend_keeps_template_exe(tmp_path, caplog):
+    """A stale *global* default warns and keeps argv[0] (only a card override hard-fails)."""
+    mgr, art = _ninfer_backend_manager(tmp_path)
+    mgr.engine_selected_backends["ninfer"] = "no-such-backend"
+    card = mgr.models["model-a"]
+    card.backend = ""
+
+    with caplog.at_level(logging.WARNING, logger="autoloader"):
+        argv, cwd, env = _launch_bridge(mgr, card, "ninfer", "model-a", 9412)
+    assert argv == ["ninfer-serve.exe", art, "--port", "9412"]
+    assert "no-such-backend" in caplog.text
+
+
 def test_list_backends_is_parameterized_by_exe_names(tmp_path):
     """list_backends filters by exe name so the llama.cpp (default) and NInfer listings
     are independent: each engine sees only the folders it can actually run."""

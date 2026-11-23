@@ -829,12 +829,65 @@ async function handleAction(id, act, btn) {
   }
 }
 
-// Backend options for the per-card (edit-modal) selector. llama.cpp cards (no
-// `engine`, or `engine === 'llama'`) use the global llama.cpp backend list; bridge
-// cards use the engine-specific list the server publishes as launcher.engine_backends
-// (e.g. the folders containing ninfer-serve.exe). Empty list => no per-card choices.
+// Engine name for llama.cpp cards; every other name is a key of launcher.engine_backends
+// (config.yaml `engines:`). Mirrors server.LLAMA_ENGINE.
+const LLAMA_ENGINE = 'llama';
+// Header engine choice is browser-local: it only scopes which engine's backends the
+// header Backend select lists. The actual default backend is stored per engine on the
+// server (launcher.engine_selected_backends / llama_server.selected_backend).
+const GLOBAL_ENGINE_KEY = 'launcher.globalEngine';
+
+// Engines offered by the header selector. Status carries them (llama.cpp first, then
+// config.yaml engines); the fallback keeps an older server payload usable.
+function engineChoicesForStatus(st) {
+  const fromStatus = (st && st.launcher && st.launcher.engines) || [];
+  if (fromStatus.length) return fromStatus;
+  return [{name: LLAMA_ENGINE, label: 'llama.cpp'}];
+}
+
+function selectedGlobalEngine(st) {
+  const choices = engineChoicesForStatus(st);
+  const names = choices.map(c => c.name);
+  let saved = '';
+  try { saved = localStorage.getItem(GLOBAL_ENGINE_KEY) || ''; } catch (e) { /* private mode */ }
+  if (names.includes(saved)) return saved;
+  // Default to llama.cpp so the header keeps its pre-existing behaviour on first load.
+  return names.includes(LLAMA_ENGINE) ? LLAMA_ENGINE : (names[0] || LLAMA_ENGINE);
+}
+
+// Rebuild the header engine select only when the engine list changes, then return the
+// engine whose backends should show. (The status payload refreshes every poll; rebuilding
+// an unchanged select would churn DOM for no reason.)
+function renderEngineSelect(st) {
+  const sel = $('global-engine-select');
+  const engine = selectedGlobalEngine(st);
+  if (!sel) return engine;
+  const choices = engineChoicesForStatus(st);
+  const sig = choices.map(c => `${c.name}\u0000${c.label}`).join('\u0001');
+  if (sel.dataset.sig !== sig) {
+    sel.innerHTML = choices
+      .map(c => `<option value="${esc(c.name)}">${esc(c.label)}</option>`).join('');
+    sel.dataset.sig = sig;
+  }
+  if (sel.value !== engine) sel.value = engine;
+  return engine;
+}
+
+// Saved global default backend for `engine` ("" = engine/system default).
+function selectedBackendForEngine(st, engine) {
+  if (!engine || engine === LLAMA_ENGINE) {
+    return (st && st.launcher && st.launcher.selected_backend) || '';
+  }
+  const perEngine = (st && st.launcher && st.launcher.engine_selected_backends) || {};
+  return perEngine[engine] || '';
+}
+
+// Backend options for an engine. llama.cpp cards (no `engine`, or `engine === 'llama'`)
+// use the global llama.cpp backend list; bridge engines use the engine-specific list the
+// server publishes as launcher.engine_backends (e.g. the folders containing
+// ninfer-serve.exe). Empty list => no per-card choices.
 function backendOptionsForEngine(st, engine) {
-  if (!engine || engine === 'llama') {
+  if (!engine || engine === LLAMA_ENGINE) {
     return (st && st.launcher && st.launcher.backends) || [];
   }
   const perEngine = (st && st.launcher && st.launcher.engine_backends) || {};
@@ -857,18 +910,25 @@ function renderEditBackendSelect(st, engine) {
 }
 
 function renderBackendSelectors(st) {
-  const backends = (st.launcher && st.launcher.backends) || [];
-  const selected = (st.launcher && st.launcher.selected_backend) || "";
+  const engine = renderEngineSelect(st);
+  const backends = backendOptionsForEngine(st, engine);
 
   const gSel = $('global-backend-select');
-
-  let gHtml = '<option value="">System Default</option>';
-  backends.forEach(b => {
-    gHtml += `<option value="${esc(b.id)}">${esc(b.name)}</option>`;
-  });
-
-  gSel.innerHTML = gHtml;
-  gSel.value = selected;
+  const sig = [engine].concat(backends.map(b => `${b.id}\u0000${b.name}`)).join('\u0001');
+  if (gSel.dataset.sig !== sig) {
+    let gHtml = '<option value="">System Default</option>';
+    backends.forEach(b => {
+      gHtml += `<option value="${esc(b.id)}">${esc(b.name)}</option>`;
+    });
+    gSel.innerHTML = gHtml;
+    gSel.dataset.sig = sig;
+  }
+  const selected = selectedBackendForEngine(st, engine);
+  // A stale saved dir (folder deleted) must not leave the select on a blank option.
+  gSel.value = backends.some(b => b.id === selected) ? selected : '';
+  // Script-based engines (token argv[0], e.g. strata/basalt) have no exe folders: the
+  // only valid choice is the default, so a live control would be a dead end.
+  gSel.disabled = engine !== LLAMA_ENGINE && backends.length === 0;
 
   // Always rebuild the edit-modal backend select so its options stay fresh against the
   // engine of the card currently open (openEditModal only sets .value, never options).
@@ -876,15 +936,21 @@ function renderBackendSelectors(st) {
   renderEditBackendSelect(st, editing && editing.engine);
 }
 
+$('global-engine-select').onchange = (ev) => {
+  try { localStorage.setItem(GLOBAL_ENGINE_KEY, ev.target.value); } catch (e) { /* private mode */ }
+  if (statusCache) renderBackendSelectors(statusCache);
+};
+
 $('global-backend-select').onchange = async (ev) => {
   const val = ev.target.value;
+  const engine = $('global-engine-select').value || LLAMA_ENGINE;
   try {
     await apiJSON('/v1/backend/select', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({backend: val})
+      body: JSON.stringify({engine, backend: val})
     });
-    showToast(`Global backend set to '${val || "Default"}'`, 'success');
+    showToast(`Global ${engine} backend set to '${val || "Default"}'`, 'success');
     await refreshAll();
   } catch (e) {
     showToast('Failed to select backend: ' + e.message, 'error');

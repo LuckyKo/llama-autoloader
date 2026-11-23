@@ -27,6 +27,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import yaml
 
 import server
 from server import ModelManager, ModelConfig
@@ -191,6 +192,58 @@ class TestStartupHappyPath:
         assert re.search(r"animation\s*:[^;]*\binfinite\b", decls) is None
         header_block = decls.split("header {", 1)[1].split("}", 1)[0]
         assert "backdrop-filter" not in header_block
+
+    def test_status_and_backend_select_per_engine(self, client, seeded_manager):
+        """BUG_0026: status publishes the engine list + per-engine defaults, and
+        POST /v1/backend/select {engine, backend} stores/persists a bridge engine's
+        global default. llama.cpp keeps its own selected_backend path."""
+        mgr = seeded_manager
+        d = mgr.backends_dir / "ninfer-A"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "ninfer-serve.exe").write_bytes(b"")
+        mgr.engines["ninfer"] = {
+            "enabled": True,
+            "label": "NInfer",
+            "argv": ["ninfer-serve.exe", "{artifact}"],
+        }
+
+        def launcher_with_ninfer_backend(expected):
+            """Read status until the cached snapshot reflects `expected`.
+
+            The manager's background status updater shares the TestClient loop; a build
+            that started before the mutation can otherwise land in the cache after we
+            clear it. Retrying is deterministic and keeps the test off private timing.
+            """
+            body = {}
+            for _ in range(40):
+                mgr._status_cache = None
+                body = client.get("/v1/status").json().get("launcher", {})
+                if body.get("engine_selected_backends", {}).get("ninfer") == expected:
+                    return body
+                time.sleep(0.05)
+            return body
+
+        launcher = launcher_with_ninfer_backend("")
+        assert [e["name"] for e in launcher["engines"]] == ["llama", "ninfer"]
+        assert launcher["engines"][1]["label"] == "NInfer"
+        assert launcher["engine_selected_backends"] == {"llama": mgr.selected_backend,
+                                                        "ninfer": ""}
+
+        r = client.post("/v1/backend/select",
+                        json={"engine": "ninfer", "backend": "ninfer-A"})
+        assert r.status_code == 200
+        assert r.json()["selected_backend"] == "ninfer-A"
+        assert mgr.engine_selected_backend("ninfer") == "ninfer-A"
+
+        launcher = launcher_with_ninfer_backend("ninfer-A")
+        assert launcher["engine_selected_backends"]["ninfer"] == "ninfer-A"
+        persisted = yaml.safe_load(Path(server.CONFIG_PATH).read_text(encoding="utf-8"))
+        assert persisted["launcher"]["engine_selected_backends"]["ninfer"] == "ninfer-A"
+
+        # Clean 400s for a typo'd engine or a backend dir that engine cannot run.
+        assert client.post("/v1/backend/select", json={"engine": "nope"}).status_code == 400
+        assert client.post("/v1/backend/select",
+                           json={"engine": "ninfer", "backend": "llama-only"}).status_code == 400
 
     def test_models_populated_from_gguf_bytes(self, client):
         """Proves scan + GGUF metadata read end-to-end: gguf_name and max_ctx_size

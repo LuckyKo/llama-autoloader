@@ -66,6 +66,10 @@ from tcp_forwarder import (LEGACY_GENERATION, RawTCPForwarder,
 _DEFAULT_ARGV = ["{interpreter}", "{serve_script}", "--engine", "{engine}",
                  "--config", "{derived_config}", "--port", "{port}", "--host", "127.0.0.1"]
 
+# Engine name for llama.cpp cards. Any other engine name is a key of the ``engines:``
+# registry. Used by the global engine selector and by per-engine default-backend lookups.
+LLAMA_ENGINE = "llama"
+
 # --------------------------------------------------------------------------
 # Logging
 # --------------------------------------------------------------------------
@@ -1309,6 +1313,11 @@ class ModelManager:
         self.binary = cfg["llama_server"]["binary"]
         self.backends_dir = Path(cfg["llama_server"].get("backends_dir", "./backends")).resolve()
         self.selected_backend = cfg["llama_server"].get("selected_backend", "")
+        # Per-engine global default backend folder names (``launcher.engine_selected_backends``).
+        # llama.cpp keeps ``llama_server.selected_backend`` for backward compatibility; this
+        # map covers bridge engines, whose cards may still override it per card.
+        self.engine_selected_backends: Dict[str, str] = dict(
+            cfg["launcher"].get("engine_selected_backends") or {})
         self.default_args = cfg["llama_server"].get("default_args", "--cache-ram 16384 --kv-unified")
         # Read global default for n_gpu_layers; None=auto-detect, 999=all layers to GPU
         self.default_n_gpu_layers: Optional[int] = cfg["llama_server"].get("default_n_gpu_layers", 999)
@@ -1683,6 +1692,30 @@ class ModelManager:
             alt = exe_name.removesuffix(".exe")
             out[eng] = self.list_backends([exe_name, alt])
         return out
+
+    def engine_choices(self) -> List[Dict[str, str]]:
+        """Engines offered by the global engine selector: llama.cpp first, then registry.
+
+        Includes disabled engines on purpose: their backend folders are still browsable,
+        and hiding a misconfigured engine would make a config typo look like "no engine".
+        """
+        out = [{"name": LLAMA_ENGINE, "label": "llama.cpp"}]
+        for name in sorted(self.engines):
+            spec = self.engines[name]
+            label = (spec.get("label") if isinstance(spec, dict) else None) or name
+            out.append({"name": name, "label": str(label)})
+        return out
+
+    def engine_selected_backend(self, engine: Optional[str]) -> str:
+        """Global default backend folder for ``engine`` ("" = engine/system default).
+
+        llama.cpp cards use ``llama_server.selected_backend``; bridge engines use
+        ``launcher.engine_selected_backends[<engine>]``. A card's own ``backend`` still
+        wins (see ``bridge_adapter._launch_bridge`` / ``resolve_binary``).
+        """
+        if not engine or engine == LLAMA_ENGINE:
+            return self.selected_backend
+        return self.engine_selected_backends.get(engine, "")
 
     def resolve_binary(self, model_cfg: Optional[ModelConfig] = None) -> str:
         # Priority 1: Per-model backend override
@@ -4673,7 +4706,7 @@ class ModelManager:
         samples) and :meth:`_make_room_for` (which needs the key to look up the stored
         profile BEFORE spawning).
         """
-        backend = cfg.backend or self.selected_backend
+        backend = cfg.backend or self.engine_selected_backend(cfg.engine)
         model_file: Dict[str, int] = {}
         try:
             st = Path(artifact).stat()
@@ -5662,6 +5695,10 @@ class ModelManager:
         backends = self.list_backends()
         # Per-engine backend lists for the WebUI's per-card selectors (see _engine_backends).
         engine_backends = self._engine_backends()
+        # Global engine selector: which engines exist + their saved default backend.
+        engines = self.engine_choices()
+        engine_selected_backends = {e["name"]: self.engine_selected_backend(e["name"])
+                                    for e in engines}
         async with self._lock:
             loaded_snap = list(self.loaded.items())
             total = len(self.models)
@@ -5694,6 +5731,8 @@ class ModelManager:
                 "selected_backend": self.selected_backend,
                 "backends": backends,
                 "engine_backends": engine_backends,
+                "engines": engines,
+                "engine_selected_backends": engine_selected_backends,
             },
             "gpus": gpus,
             "hardware": hardware,
@@ -6088,6 +6127,9 @@ class StrataCardCreate(BaseModel):
 
 class SelectBackendPayload(BaseModel):
     backend: str = ""
+    # Empty/llama = the llama.cpp global backend (llama_server.selected_backend); any
+    # other name selects that bridge engine's own global default backend.
+    engine: str = LLAMA_ENGINE
 
 class StateLabel(BaseModel):
     label: str = "default"
@@ -6120,15 +6162,41 @@ async def get_backends():
 
 @app.post("/v1/backend/select")
 async def select_backend(body: SelectBackendPayload):
-    if body.backend:
-        backends = manager.list_backends()
-        backend_ids = [b["id"] for b in backends]
-        if body.backend not in backend_ids:
-            raise HTTPException(400, f"Unknown backend: '{body.backend}'. Available: {backend_ids}")
-    manager.selected_backend = body.backend
-    # Persist to config.yaml
+    """Set the global default backend for one engine.
+
+    llama.cpp writes ``llama_server.selected_backend`` (resolved immediately);
+    bridge engines write ``launcher.engine_selected_backends[<engine>]`` and resolve
+    their exe at launch time. A card's own ``backend`` always overrides this.
+    """
+    engine = body.engine or LLAMA_ENGINE
     cfg_yaml = manager.cfg
-    cfg_yaml["llama_server"]["selected_backend"] = body.backend
+    if engine == LLAMA_ENGINE:
+        if body.backend:
+            backends = manager.list_backends()
+            backend_ids = [b["id"] for b in backends]
+            if body.backend not in backend_ids:
+                raise HTTPException(400, f"Unknown backend: '{body.backend}'. Available: {backend_ids}")
+        manager.selected_backend = body.backend
+        cfg_yaml["llama_server"]["selected_backend"] = body.backend
+        resolved = manager.resolve_binary(None)
+    else:
+        if engine not in manager.engines:
+            known = [LLAMA_ENGINE] + sorted(manager.engines)
+            raise HTTPException(400, f"Unknown engine: '{engine}'. Available: {known}")
+        if body.backend:
+            backend_ids = [b["id"] for b in manager._engine_backends().get(engine, [])]
+            if body.backend not in backend_ids:
+                raise HTTPException(
+                    400,
+                    f"Unknown backend for engine '{engine}': '{body.backend}'. "
+                    f"Available: {backend_ids}")
+        manager.engine_selected_backends[engine] = body.backend
+        # Bridge exes are resolved from each card at launch, so there is no single
+        # binary to report here (empty keeps the payload shape stable).
+        cfg_yaml.setdefault("launcher", {}).setdefault(
+            "engine_selected_backends", {})[engine] = body.backend
+        resolved = ""
+    # Persist to config.yaml
     try:
         _atomic_write_text(
             CONFIG_PATH,
@@ -6137,10 +6205,14 @@ async def select_backend(body: SelectBackendPayload):
         )
     except OSError as e:
         log.warning(f"Failed to persist backend selection to {CONFIG_PATH}: {e}")
-    log.info(f"Global backend selected: '{body.backend}' -> resolved binary: '{manager.resolve_binary(None)}'")
+    log.info(
+        f"Global backend selected: engine '{engine}' -> "
+        f"'{manager.engine_selected_backend(engine)}'"
+        + (f" (resolved binary: '{resolved}')" if resolved else ""))
     return {
-        "selected_backend": manager.selected_backend,
-        "resolved_binary": manager.resolve_binary(None),
+        "engine": engine,
+        "selected_backend": manager.engine_selected_backend(engine),
+        "resolved_binary": resolved,
     }
 
 @app.get("/v1/status")

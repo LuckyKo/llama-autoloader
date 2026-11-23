@@ -102,6 +102,7 @@ models:
 - **launcher.base_port**: First port allocated for llama-server instances (default: 9001)
 - **launcher.host**: Host address for the autoloader itself (default: 127.0.0.1)
 - **launcher.port**: Port for the autoloader's REST API and proxy endpoints (default: 9124)
+- **launcher.engine_selected_backends**: Per-engine global default backend folder map, written by `POST /v1/backend/select` (bridge engines only; llama.cpp keeps `llama_server.selected_backend`). A card's own `backend` still overrides it.
 - **llama_server.backends_dir**: Directory containing llama-server builds (subdirectories)
 - **llama_server.binary**: Fallback binary name/path if no backend is selected
 - **llama_server.default_args**: Space-separated string of arguments passed to every llama-server instance
@@ -868,7 +869,12 @@ List available backend builds.
 
 #### `POST /v1/backend/select`
 
-Select global backend. Request body: `{ "backend": "<folder_name>" }`.
+Select the global default backend for one engine. Request body:
+`{ "engine": "ninfer", "backend": "<folder_name>" }`. `engine` defaults to `llama`
+(llama.cpp), which persists to `llama_server.selected_backend` and resolves immediately;
+a bridge engine persists to `launcher.engine_selected_backends` and its exe is resolved
+per card at launch. An empty `backend` resets that engine to its default. A card's own
+`backend` field always takes precedence.
 
 #### `GET /v1/status`
 

@@ -17,12 +17,15 @@ the existing llama path is untouched.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any, Dict
 
 _TOKEN_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+log = logging.getLogger("autoloader")
 
 
 def _deep_overlay(base: Dict[str, Any], overlays: Dict[str, Any]) -> Dict[str, Any]:
@@ -127,24 +130,32 @@ def _launch_bridge(mgr, cfg, engine_name: str, model_id: str, port: int):
     if not argv_template:
         raise ValueError(f"engines.{engine_name}.argv is required (no default; each engine supplies its own launch template)")
     argv = _expand(argv_template, tokens)
-    # Per-card backend override. Like llama.cpp resolve_binary Priority 1 (a backend DIR
-    # name), but it HARD-FAILS on a missing dir instead of silently falling back: a bridge
-    # engine has no safe default, so launching the wrong exe is worse than a clean error.
-    # The exe NAME is inherited from the global argv[0] basename (single source of truth —
-    # do NOT hardcode an exe name here).
-    if getattr(cfg, "backend", None):
+    # Per-card backend override, else the engine's global default (chosen in the WebUI
+    # header). Like llama.cpp resolve_binary Priority 1/2 this is a backend DIR name, and
+    # the exe NAME is inherited from the global argv[0] basename (single source of truth —
+    # do NOT hardcode an exe name here). A card's own backend HARD-FAILS when its dir lacks
+    # the exe (a bridge engine has no safe default); a stale *global* default only warns
+    # and keeps the engine's configured argv[0].
+    card_backend = getattr(cfg, "backend", None)
+    backend_dir = card_backend or mgr.engine_selected_backend(engine_name)
+    if backend_dir:
         exe_name = os.path.basename(str(argv[0]))
-        b_dir = Path(mgr.backends_dir) / cfg.backend
+        b_dir = Path(mgr.backends_dir) / backend_dir
         candidate = b_dir / exe_name
         if not candidate.exists():
             candidate = b_dir / exe_name.removesuffix(".exe")
         if candidate.exists():
             argv[0] = str(candidate)
-        else:
+        elif card_backend:
             raise ValueError(
-                f"Card backend '{cfg.backend}' not found under {b_dir} "
+                f"Card backend '{card_backend}' not found under {b_dir} "
                 f"(expected exe '{exe_name}')"
             )
+        else:
+            log.warning(
+                "Engine '%s' global backend '%s' not found under %s "
+                "(expected exe '%s'); keeping the engine's configured argv[0]",
+                engine_name, backend_dir, b_dir, exe_name)
     if cfg.min_free_vram_mib and spec.get("min_free_vram_flag"):
         argv += [spec["min_free_vram_flag"], str(cfg.min_free_vram_mib)]
     argv += list(cfg.extra_args)

@@ -39,6 +39,7 @@ launcher:
   host: 127.0.0.1
   port: 9124
   base_port: 9001          # first port assigned to spawned llama-servers
+  engine_selected_backends: {}   # per-engine default backend dirs (bridge engines)
 
 llama_server:
   binary: llama-server     # fallback binary name/path
@@ -74,6 +75,12 @@ python server.py --host 127.0.0.1 --port 9124
 ```
 
 Open **http://127.0.0.1:9124** in your browser for the WebUI dashboard.
+
+The header's **Engine** pulldown scopes the **Backend** pulldown to that engine's backend
+folders. Picking a backend stores it as that engine's global default; a card's own
+`backend` field still overrides it. Script-based engines (e.g. strata/basalt) have no
+binary folders, so only the default is offered.
+
 
 ---
 
@@ -713,21 +720,26 @@ curl http://127.0.0.1:9124/v1/backends
 
 #### `POST /v1/backend/select`
 
-Set the global active backend. All models without a per-model override will use this build.
+Set the global default backend for an engine. With no `engine` (or `"engine": "llama"`) it targets llama.cpp; all llama models without a per-model override use that build. For a bridge engine it stores `launcher.engine_selected_backends[<engine>]`, and cards of that engine without their own `backend` use it at launch.
 
 ```bash
+# llama.cpp
 curl -X POST http://127.0.0.1:9124/v1/backend/select \
   -H 'Content-Type: application/json' \
   -d '{"backend": "llama.cpp-win-x86_64-nvidia-cuda12-avx2-2.23.1"}'
+
+# a bridge engine (e.g. NInfer)
+curl -X POST http://127.0.0.1:9124/v1/backend/select \
+  -H 'Content-Type: application/json' \
+  -d '{"engine": "ninfer", "backend": "ninfer-win-x86_64-nvidia-cuda13.4-120a"}'
 ```
 
-Pass `{"backend": ""}` to reset to auto-detect.
+Pass `{"backend": ""}` (plus `engine` for a bridge engine) to reset that engine to its default.
 
 **Backend Resolution Order:**
 1. Per-model `backend` field (from sidecar config)
-2. Global `selected_backend` (set via this endpoint or `config.yaml`)
-3. First available build scanned from `backends/`
-4. Fallback `binary` value from `config.yaml`
+2. Global default for that engine (`selected_backend` for llama.cpp, `engine_selected_backends[<engine>]` for bridge engines)
+3. llama.cpp only: first available build scanned from `backends/`, then the fallback `binary` value from `config.yaml`; bridge engines keep their configured `argv[0]`
 
 ---
 
@@ -864,7 +876,10 @@ curl http://127.0.0.1:9124/v1/status
     "port": 9124,
     "binary": "N:\\...\\llama-server.exe",
     "selected_backend": "",
-    "backends": [...]
+    "backends": [...],
+    "engine_backends": {"ninfer": [...], "strata": []},
+    "engines": [{"name": "llama", "label": "llama.cpp"}, {"name": "ninfer", "label": "NInfer"}],
+    "engine_selected_backends": {"llama": "", "ninfer": ""}
   },
   "gpus": [
     {
