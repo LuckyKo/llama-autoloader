@@ -1305,9 +1305,11 @@ def _tree_survivors(tree_pids: set, expected_ctime: Dict[int, float]) -> List["p
 # children are reaped on a non-graceful death without any PID bookkeeping or signal
 # handler. Set in JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags (0x00002000).
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-# SetInformationJobObject information class id selecting JobObjectBasicLimitInformation,
-# the struct that carries LimitFlags.
-_JOB_OBJECT_BASIC_LIMIT_INFORMATION = 2
+# SetInformationJobObject information class id selecting JobObjectExtendedLimitInformation.
+# JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is accepted ONLY by this class: JobObjectBasicLimitInformation
+# (class 2) rejects it with ERROR_INVALID_PARAMETER (87), so the extended struct — which embeds a
+# JOBOBJECT_BASIC_LIMIT_INFORMATION whose LimitFlags carries the flag — is the only correct carrier.
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 # OpenProcess rights AssignProcessToJobObject needs: PROCESS_SET_QUOTA (place the
 # process in a job) and PROCESS_TERMINATE (the job's authority to kill it on close).
 _PROCESS_SET_QUOTA = 0x0100
@@ -1332,6 +1334,29 @@ if platform.system() == "Windows":
             ("Affinity", ctypes.c_void_p),
             ("PriorityClass", ctypes.c_uint32),
             ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    # KILL_ON_JOB_CLOSE must be sent through JobObjectExtendedLimitInformation (class 9); the
+    # basic-limit class rejects the flag. x64 layout: 64 (basic) + 48 (IO_COUNTERS) + 4*SIZE_T
+    # = 144 bytes. LimitFlags still sits at byte offset 16 (inside the nested BasicLimitInformation).
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
     _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -1381,10 +1406,10 @@ def _create_kill_on_close_job(pid: int) -> int:
         if not hjob:
             log.warning("Job Object: CreateJobObjectW returned NULL for pid %s", pid)
             return 0
-        info = _JOBOBJECT_BASIC_LIMIT_INFORMATION()
-        info.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not _kernel32.SetInformationJobObject(
-                hjob, _JOB_OBJECT_BASIC_LIMIT_INFORMATION,
+                hjob, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                 ctypes.byref(info), ctypes.sizeof(info)):
             log.warning("Job Object: SetInformationJobObject failed for pid %s (err %s)",
                         pid, ctypes.get_last_error())

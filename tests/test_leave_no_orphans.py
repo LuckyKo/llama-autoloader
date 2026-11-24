@@ -123,22 +123,49 @@ def test_create_kill_on_close_job_is_best_effort():
 
 @pytest.mark.skipif(platform.system() != "Windows", reason="Job Object is Windows-only")
 def test_job_object_struct_layout_is_api_correct():
-    """Lock the JOBOBJECT_BASIC_LIMIT_INFORMATION byte layout to the Win32 ABI.
+    """Lock the struct F-B actually sends to the Win32 ABI.
 
-    Deterministic and API-free, so it guards the F-B buffer even on hosts where the
-    sandbox forbids Job Object operations (see the reap test below). A wrong field
-    type/offset would be a genuine production bug (SetInformationJobObject would fail
-    with ERROR_INVALID_PARAMETER), so this test must still fail if the struct regresses.
+    Production arms the job via JobObjectExtendedLimitInformation (class 9), because
+    JobObjectBasicLimitInformation (class 2) rejects JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    with ERROR_INVALID_PARAMETER (87). So the struct that matters is
+    _JOBOBJECT_EXTENDED_LIMIT_INFORMATION: 64 (nested basic) + 48 (IO_COUNTERS) +
+    4*SIZE_T = 144 bytes on x64, with LimitFlags still at byte offset 16 (little-endian)
+    inside the nested BasicLimitInformation. Deterministic and API-free; a field
+    type/order regression shifts the size or offset and fails here.
     """
     import ctypes
-    info = server._JOBOBJECT_BASIC_LIMIT_INFORMATION()
-    info.LimitFlags = server.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    raw = ctypes.string_at(ctypes.addressof(info), ctypes.sizeof(info))
-    # sizeof(JOBOBJECT_BASIC_LIMIT_INFORMATION) == 64 on x64; LimitFlags sits at
-    # offset 16, little-endian. This is the exact buffer the MS SDK sample sends.
-    assert ctypes.sizeof(info) == 64, f"unexpected struct size {ctypes.sizeof(info)}"
+    assert ctypes.sizeof(server._JOBOBJECT_BASIC_LIMIT_INFORMATION) == 64
+    ext = server._JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    assert ctypes.sizeof(ext) == 144, f"unexpected extended struct size {ctypes.sizeof(ext)}"
+    ext.BasicLimitInformation.LimitFlags = server.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    raw = ctypes.string_at(ctypes.addressof(ext), ctypes.sizeof(ext))
     assert raw[16:20] == bytes.fromhex("00200000"), (
         f"JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE not at offset 16: {raw.hex()}")
+
+
+@pytest.mark.skipif(platform.system() != "Windows", reason="Job Object is Windows-only")
+def test_set_information_job_object_kill_on_close_succeeds():
+    """Functional guard: the kernel must ACCEPT the kill-on-close arm.
+
+    The layout test above only pins the buffer bytes; it cannot prove the OS accepts the
+    call — the false-positive that let the original bug ship. _create_kill_on_close_job
+    sent KILL_ON_JOB_CLOSE on JobObjectBasicLimitInformation (class 2), which the kernel
+    rejects with ERROR_INVALID_PARAMETER (87), so the flag was never armed and engine
+    children survived an ungraceful parent death. This test calls SetInformationJobObject
+    exactly as production does (class 9 + extended struct) and asserts it returns TRUE.
+    """
+    import ctypes
+    hjob = server._kernel32.CreateJobObjectW(None, None)
+    assert hjob, f"CreateJobObjectW failed (err {ctypes.get_last_error()})"
+    try:
+        info = server._JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = server.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = server._kernel32.SetInformationJobObject(
+            hjob, server._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info), ctypes.sizeof(info))
+        assert ok, f"SetInformationJobObject rejected (err {ctypes.get_last_error()})"
+    finally:
+        server._kernel32.CloseHandle(hjob)
 
 
 @pytest.mark.skipif(platform.system() != "Windows", reason="Job Object is Windows-only")
@@ -156,7 +183,9 @@ def test_kill_on_close_job_handle_reaps_child(real_child):
     if not handle:
         pytest.skip(
             "cannot arm a kill-on-close Job Object here (child likely already in a "
-            "job or job ops restricted); F-B is API-correct — layout verified by "
+            "job or job ops restricted); F-B is API-correct — the kernel accepts the "
+            "class-9 struct+flag (proven by "
+            "test_set_information_job_object_kill_on_close_succeeds); layout sanity in "
             "test_job_object_struct_layout_is_api_correct")
     try:
         assert _pid_live(pid)
