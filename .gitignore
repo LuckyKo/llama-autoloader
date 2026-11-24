@@ -61,6 +61,11 @@ logs/
 # Personal ops tooling (machine-specific)
 restart.bat
 
+# Personal/machine-specific runtime config: fill in from config.example.yaml;
+# the template stays tracked, the live config.yaml is per-install
+config.yaml
+!config.example.yaml
+
 # States
 states/
 

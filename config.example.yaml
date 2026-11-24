@@ -1,3 +1,19 @@
+# llama-autoloader config template (base config for a fresh machine)
+#
+# HOW TO USE:
+#   1. Copy this file to `config.yaml` in the same directory.
+#   2. Fill in every <PLACEHOLDER> below with paths valid on your machine.
+#   3. `config.yaml` is gitignored (personal/machine-specific); this template
+#      (config.example.yaml) is the only tracked copy.
+#
+# PLACEHOLDERS TO FILL IN:
+#   <AUTOLOADER_ROOT>   root dir of this llama-autoloader checkout
+#   <MODELS_ROOT>       root dir containing your model artifacts
+#   <STRATA_ROOT>       root dir of your Strata checkout
+#   <BASALT_ROOT>       root dir of your basalt install
+#   <NINFER_ARTIFACTS>  dir holding your .ninfer model artifacts
+#   <NINFER_BACKEND>    backend dir name under <AUTOLOADER_ROOT>/backends/ (ninfer)
+#   <LLAMA_BACKEND>     backend dir name under <AUTOLOADER_ROOT>/backends/ (llama.cpp)
 engines:
   strata:
     argv:
@@ -17,12 +33,12 @@ engines:
       - '*'
       idle_unload_s: 0
       lazy_load: false
-      slot_save_path: N:/work/stuff/Beta/llama-autoloader/states
+      slot_save_path: "<AUTOLOADER_ROOT>/states"
     config_overlay_dynamic:
       aliases:
       - '{model_id}'
-    configs_dir: N:/work/WD/Strata
-    cwd: N:/work/WD/Strata
+    configs_dir: "<STRATA_ROOT>"
+    cwd: "<STRATA_ROOT>"
     enabled: true
     env_scrub:
     - STRATA_API_KEY
@@ -30,14 +46,14 @@ engines:
     graceful_unload:
       path: /v1/unload
       timeout_seconds: 20
-    interpreter: N:/work/WD/Strata/.venv/Scripts/python.exe
+    interpreter: "<STRATA_ROOT>/terminal/.venv/Scripts/python.exe"
     label: Strata
     min_free_vram_flag: --min-free-vram-mib
     ready_timeout_seconds: 600
-    serve_script: N:/work/WD/Strata/terminal/serve/server.py
+    serve_script: "<STRATA_ROOT>/terminal/serve/server.py"
   ninfer:
     argv:
-    - N:/work/stuff/Beta/llama-autoloader/backends/ninfer-win-x86_64-nvidia-cuda13.4-120a-custom-5bbae8df/ninfer-serve.exe
+    - "<AUTOLOADER_ROOT>/backends/<NINFER_BACKEND>/ninfer-serve.exe"
     - '{artifact}'
     - --port
     - '{port}'
@@ -46,7 +62,7 @@ engines:
     - --model-id
     - '{model_id}'
     - --slot-save-path
-    - N:/work/stuff/Beta/llama-autoloader/states
+    - "<AUTOLOADER_ROOT>/states"
     artifact_ext: .ninfer
     config_key: artifact
     derive_config: false
@@ -55,7 +71,7 @@ engines:
     ready_timeout_seconds: 600
   basalt:
     argv:
-    - N:/work/WD/basalt/bin/basalt.exe
+    - "<BASALT_ROOT>/bin/basalt.exe"
     - serve
     - --config
     - '{derived_config}'
@@ -70,13 +86,13 @@ engines:
         idle-unload: 0
         lazy: false
       engine:
-        conversation-cache-dir: N:/work/stuff/Beta/llama-autoloader/states/basalt
+        conversation-cache-dir: "<AUTOLOADER_ROOT>/states/basalt"
         conversation-cache-disk-mib: 4096
     config_overlay_dynamic:
       server:
         alias: '{model_id}'
-    configs_dir: N:/work/WD/basalt
-    cwd: N:/work/WD/basalt
+    configs_dir: "<BASALT_ROOT>"
+    cwd: "<BASALT_ROOT>"
     enabled: true
     label: Basalt
     min_free_vram_flag: --min-free-vram-mib
@@ -90,12 +106,14 @@ launcher:
   base_port: 9001
   host: 127.0.0.1
   port: 9124
+  engine_selected_backends:
+    ninfer: "<NINFER_BACKEND>"
 llama_server:
   backends_dir: ./backends
   binary: llama-server
   default_args: --no-webui --parallel 1 --jinja --kv-unified --cache-ram 32768
   default_n_gpu_layers: 999
-  selected_backend: llama.cpp-win-x86_64-nvidia-cuda13-avx2-1.0.0-custom-dcfb525ea
+  selected_backend: "<LLAMA_BACKEND>"
 logging:
   backup_count: 5
   enabled: true
@@ -103,15 +121,15 @@ logging:
   level: INFO
   log_dir: ./logs
   max_bytes: 10485760
-artifacts_base_dir: N:/work/stuff/Beta/NInfer
+artifacts_base_dir: "<NINFER_ARTIFACTS>"
 models:
   auto_save_state: false
   idle_timeout_seconds: 3600
   max_loaded_models: 1
   occupancy_profiles: true
-  root_dir: n:/work/stuff/Beta
-  save_state_dir: N:/work/stuff/Beta/llama-autoloader/states
-  save_state_max_keep: 3
+  root_dir: "<MODELS_ROOT>"
+  save_state_dir: "<AUTOLOADER_ROOT>/states"
+  save_state_max_keep: 6
   save_state_max_bytes: 17179869184
   save_state_max_age_days: 0
   vram:
