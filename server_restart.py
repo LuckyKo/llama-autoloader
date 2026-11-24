@@ -13,10 +13,10 @@ would outlive the console and break the "restart in place" contract.
 
 import os
 import sys
-from typing import NoReturn
+from typing import Callable, NoReturn, Optional
 
 
-def restart_server_process() -> NoReturn:
+def restart_server_process(reap_all_now: Optional[Callable[[], None]] = None) -> NoReturn:
     """Re-launch the autoloader server in place via ``os.execl`` (same interpreter + argv + env).
 
     Does NOT return on success: ``os.execl`` replaces the process image (POSIX) or
@@ -38,6 +38,20 @@ def restart_server_process() -> NoReturn:
     no EADDRINUSE race). If any other ``atexit``/lifespan cleanup is added later
     that must run on restart, invoke it in the endpoint before the re-exec,
     because the hard exit will skip it.
+
+    ``reap_all_now`` is an optional best-effort callable run ONLY if ``execl``
+    returns (its failure path) — it force-releases any still-tracked engine child
+    before ``os._exit(1)`` so the failure fallback does not orphan them. Largely
+    redundant with the Windows kill-on-close Job Object, which the OS closes at
+    process teardown regardless, but kept as belt-and-suspenders.
     """
     os.execl(sys.executable, sys.executable, *sys.argv)
+    # execl replacing the image does not return on success. Reaching here means it
+    # failed (or returned); reap tracked engine children before the forced exit so the
+    # failure path does not orphan them. A reap error must never replace the exit code.
+    if reap_all_now is not None:
+        try:
+            reap_all_now()
+        except Exception:  # noqa: BLE001 - best-effort before a forced exit
+            pass
     os._exit(1)

@@ -419,6 +419,15 @@ _WINDOWS_RESERVED_NAMES = {
 }
 
 
+# Attempts to place the temp file over the target before giving up. A residual engine
+# that has not yet released the target (only reachable after the F-B gap is already
+# closed, so this is defense-in-depth, not the primary cure) can transiently return
+# PermissionError on the replace; a brief retry absorbs it while a persistent lock
+# still raises so the caller sees a real failure. 1 disables the retry.
+_ATOMIC_WRITE_REPLACE_ATTEMPTS = 3
+_ATOMIC_WRITE_REPLACE_BACKOFF_S = 0.1
+
+
 def _atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
     """Write ``text`` to ``path`` atomically (temp file + os.replace).
 
@@ -442,7 +451,17 @@ def _atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
                 # Some network/special filesystems do not implement fsync.
                 # os.replace below is still enough to avoid partial files.
                 pass
-        os.replace(tmp_path, path)
+        # Retry the replace on a transient share-lock so a residual held file (see
+        # the constants above) does not hard-fail the save; a persistent lock still
+        # raises through the except below. The success path breaks on the first try.
+        for _attempt in range(_ATOMIC_WRITE_REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if _attempt >= _ATOMIC_WRITE_REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(_ATOMIC_WRITE_REPLACE_BACKOFF_S)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -647,6 +666,10 @@ class LoadedModel:
     starting_at: float = field(default_factory=time.time)
     ready: bool = False
     pid: int = 0
+    # Windows-only kill-on-close Job Object handle (0 = none). Held open so the OS
+    # reaps the engine subtree if the autoloader dies ungracefully; see
+    # _create_kill_on_close_job.
+    job_handle: int = 0
     state_path: Optional[Path] = None
     # In-flight LLM requests currently being relayed to this engine. Used by
     # both the idle reaper and LRU eviction so a long generation is never
@@ -1269,6 +1292,290 @@ def _tree_survivors(tree_pids: set, expected_ctime: Dict[int, float]) -> List["p
     except Exception:  # noqa: BLE001 - best-effort scan
         pass
     return list(found.values())
+
+
+# --------------------------------------------------------------------------
+# Engine-orphan backstop: kill-on-close Job Object (Windows) and forced reaper
+# --------------------------------------------------------------------------
+# A Job Object carrying this flag in its basic-limit LimitFlags tells the kernel to
+# terminate EVERY process in the job — and every process a job member later spawns
+# into the same job — the instant the LAST handle to the job object is closed. Closing
+# happens automatically when the owning process exits for ANY reason (crash, unhandled
+# exception, taskkill /F, os._exit, an in-place re-exec of the old image), so engine
+# children are reaped on a non-graceful death without any PID bookkeeping or signal
+# handler. Set in JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags (0x00002000).
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+# SetInformationJobObject information class id selecting JobObjectBasicLimitInformation,
+# the struct that carries LimitFlags.
+_JOB_OBJECT_BASIC_LIMIT_INFORMATION = 2
+# OpenProcess rights AssignProcessToJobObject needs: PROCESS_SET_QUOTA (place the
+# process in a job) and PROCESS_TERMINATE (the job's authority to kill it on close).
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_TERMINATE = 0x0001
+
+# ctypes/kernel32 wiring is Windows-only. On POSIX engine children are covered by
+# start_new_session=True + killpg in _kill_proc, so the helpers below no-op there.
+if platform.system() == "Windows":
+    import ctypes
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_void_p),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    # get_last_error() is only populated when use_last_error=True, so the warning
+    # sites in _create_kill_on_close_job log the true GetLastError of the failing call.
+    _kernel32.SetInformationJobObject.use_last_error = True
+    _kernel32.OpenProcess.use_last_error = True
+    _kernel32.AssignProcessToJobObject.use_last_error = True
+
+
+def _create_kill_on_close_job(pid: int) -> int:
+    """Arm ``pid`` with a private kill-on-close Job Object and return the job handle.
+
+    The returned integer handle MUST stay open for as long as the engine should be tied
+    to us, because closing the last handle is exactly the event that asks the kernel to
+    terminate the job's whole tree. We keep it in the LoadedModel and release it only
+    once the engine is gone (best-effort close on unload) or when the autoloader dies
+    (the OS closes it, reaping the engine); closing it right after assignment would
+    kill the child immediately, which is the opposite of what we want.
+
+    A process a job member later spawns joins the same job automatically (unless it
+    requests CREATE_BREAKAWAY_FROM_JOB), so a strata launcher's engine binary and
+    vision-encoder grandchildren are covered by the single handle.
+
+    Returns 0 (no handle) on POSIX and on any Win32 failure. Best-effort by design: a
+    failed job arm must never fail a load — the PID-based _kill_proc remains the
+    authority on a graceful unload. The child is already running when we assign, so a
+    child that exits before OpenProcess is simply treated as already-dead (no handle).
+
+    AssignProcessToJobObject legitimately fails (ERROR_ACCESS_DENIED) when the child is
+    already a member of another Job Object — e.g. a launcher that wraps its whole process
+    tree in a job, or a sandbox that forbids job nesting. We do NOT use
+    CREATE_BREAKAWAY_FROM_JOB, so under such a launcher the kill-on-close arm is simply a
+    no-op and the PID reaper carries the load. Under the autoloader's normal console
+    launch (start.bat) the children are free, so the job arms and the structural backstop
+    is active.
+    """
+    if platform.system() != "Windows":
+        return 0
+    hjob = None
+    try:
+        hjob = _kernel32.CreateJobObjectW(None, None)
+        if not hjob:
+            log.warning("Job Object: CreateJobObjectW returned NULL for pid %s", pid)
+            return 0
+        info = _JOBOBJECT_BASIC_LIMIT_INFORMATION()
+        info.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not _kernel32.SetInformationJobObject(
+                hjob, _JOB_OBJECT_BASIC_LIMIT_INFORMATION,
+                ctypes.byref(info), ctypes.sizeof(info)):
+            log.warning("Job Object: SetInformationJobObject failed for pid %s (err %s)",
+                        pid, ctypes.get_last_error())
+            _kernel32.CloseHandle(hjob)
+            return 0
+        hproc = _kernel32.OpenProcess(
+            _PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+        if not hproc:
+            # The child exited before we could open it: nothing left to wrap.
+            log.info("Job Object: OpenProcess failed for pid %s (err %s); child already gone",
+                     pid, ctypes.get_last_error())
+            _kernel32.CloseHandle(hjob)
+            return 0
+        try:
+            if not _kernel32.AssignProcessToJobObject(hjob, hproc):
+                log.warning("Job Object: AssignProcessToJobObject failed for pid %s (err %s)",
+                            pid, ctypes.get_last_error())
+                _kernel32.CloseHandle(hjob)
+                return 0
+        finally:
+            # Only the process handle is closed here; the job handle is held by the caller.
+            _kernel32.CloseHandle(hproc)
+        return int(hjob)
+    except Exception as e:  # noqa: BLE001 - job arming is best-effort, never fatal
+        if hjob:
+            try:
+                _kernel32.CloseHandle(hjob)
+            except Exception:  # noqa: BLE001 - nothing else to do in an error path
+                pass
+        log.warning("Job Object: setup failed for pid %s: %s", pid, e)
+        return 0
+
+
+def _release_engine_job_handle(handle: int) -> None:
+    """Close a kill-on-close job handle so the OS can reap any process still in the job.
+
+    Used to free the kernel object once an engine is gone (so handle count does not grow
+    across many load/unload cycles) and as the first escalation step of the restart gate.
+    Windows-only; a no-op for a 0 handle or on POSIX.
+    """
+    if not handle or platform.system() != "Windows":
+        return
+    try:
+        _kernel32.CloseHandle(wintypes.HANDLE(handle))
+    except Exception as e:  # noqa: BLE001 - best-effort cleanup
+        log.debug("Job Object: CloseHandle(%s) failed: %s", handle, e)
+
+
+def _force_kill_pid(pid: int) -> None:
+    """Force-kill one pid via psutil.kill(), swallowing termination races. Best-effort."""
+    try:
+        psutil.Process(pid).kill()
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        pass
+    except Exception as e:  # noqa: BLE001 - the re-scan below is the truth
+        log.warning("Forced reaper: kill(%s) failed: %s", pid, e)
+
+
+def _live_tracked_engine_pids(manager) -> List[int]:
+    """Return pids of engines still tracked in ``manager.loaded`` that are alive.
+
+    A model leaves ``loaded`` only when its engine is verified gone, so this set is the
+    authoritative "did anything we spawned survive" check, independent of any endpoint's
+    result shape. Non-zombie only; an un-probeable pid is treated as gone.
+    """
+    pids: List[int] = []
+    for lm in list(manager.loaded.values()):
+        pid = getattr(lm, "pid", 0) or (lm.process.pid if getattr(lm, "process", None) else 0)
+        if not pid:
+            continue
+        try:
+            proc = psutil.Process(pid)
+            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                pids.append(pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        except Exception:  # noqa: BLE001 - cannot probe -> treat as gone
+            pass
+    return pids
+
+
+# Bound the forced-kill helpers in _force_reap_engine_tree: the cap on the taskkill
+# subprocess itself, and how often to poll for tree disappearance while waiting out
+# KILL_TREE_DRAIN_TIMEOUT_S. Poll interval matches the graceful _kill_proc drain loop.
+_TASKKILL_TIMEOUT_S = 10
+_KILL_TREE_POLL_INTERVAL_S = 0.25
+
+
+def _force_reap_engine_tree(pid: int, job_handle: int = 0) -> bool:
+    """Force-terminate one engine's whole process tree and wait until it is verifiably gone.
+
+    Used by the /v1/restart gate to turn a failed in-process unload into either a reaped
+    engine or an explicit refusal, instead of re-exec'ing over a live orphan. Escalation
+    order, strictly more aggressive than the graceful unload that already failed:
+      1. release the engine's kill-on-close job handle so the kernel terminates the job
+         tree (covers grandchildren that the pid scan cannot reach);
+      2. force psutil.kill() on every snapshotted tree member, skipping the graceful
+         terminate-and-wait the normal unload already gave it;
+      3. on Windows, taskkill /T /F reaches descendants that reparented out of psutil's
+         view of the tree;
+      4. poll the same tree-complete scan _kill_proc uses until the whole tree is gone.
+    Returns True only when the tree is verifiably gone; bounded by
+    KILL_TREE_DRAIN_TIMEOUT_S so a hung engine cannot make the gate wait forever.
+    """
+    # Snapshot the tree + create-time fingerprints BEFORE any kill so the pid-recycling
+    # guard in _tree_survivors distinguishes our descendants from a recycled unrelated pid.
+    tree_pids = {pid}
+    expected_ctime: Dict[int, float] = {}
+    try:
+        root = psutil.Process(pid)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return True  # already gone or un-reachable from here
+    except Exception:  # noqa: BLE001 - cannot probe the root -> assume gone
+        return True
+    try:
+        expected_ctime[pid] = root.create_time()
+    except Exception:  # noqa: BLE001 - un-fingerprintable pid (best-effort)
+        pass
+    try:
+        for kid in root.children(recursive=True):
+            tree_pids.add(kid.pid)
+            try:
+                expected_ctime[kid.pid] = kid.create_time()
+            except Exception:  # noqa: BLE001
+                pass
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        pass  # root raced our scan; the poll below is the authority
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 1) release the job handle -> KILL_ON_JOB_CLOSE asks the kernel to reap the tree.
+    _release_engine_job_handle(job_handle)
+    # 2) aggressive force-kill of every snapshotted member.
+    for p in list(tree_pids):
+        _force_kill_pid(p)
+    # 3) Windows-only tree-wide force kill that reaches reparented descendants.
+    if platform.system() == "Windows":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                capture_output=True, text=True, timeout=_TASKKILL_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 - the poll below decides
+            log.warning("Forced reaper: taskkill /T /F /PID %s failed: %s", pid, e)
+
+    # 4) bounded poll; force-kill any survivor surfaced by the tree-complete scan.
+    deadline = time.monotonic() + KILL_TREE_DRAIN_TIMEOUT_S
+    while time.monotonic() < deadline:
+        survivors = _tree_survivors(tree_pids, expected_ctime)
+        if not survivors:
+            return True
+        for proc in survivors:
+            _force_kill_pid(proc.pid)
+        time.sleep(_KILL_TREE_POLL_INTERVAL_S)
+    gone = not _tree_survivors(tree_pids, expected_ctime)
+    if not gone:
+        log.error("Forced reaper: engine pid %s tree still alive after forced kill", pid)
+    return gone
+
+
+def list_live_engine_children(manager) -> List[int]:
+    """Every LIVE, non-zombie engine pid still tracked in ``manager.loaded``, plus its
+    live descendants (recursive). ``[]`` is the no-orphan invariant the re-exec / evict /
+    unload paths must satisfy; exposed for the orphan regression tests.
+
+    A model is only removed from ``loaded`` once its engine is verified dead, so a
+    non-empty result after an unload means something we spawned survived.
+    """
+    live: List[int] = []
+    for lm in list(manager.loaded.values()):
+        pid = getattr(lm, "pid", 0) or (lm.process.pid if getattr(lm, "process", None) else 0)
+        if not pid:
+            continue
+        try:
+            proc = psutil.Process(pid)
+            if not (proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE):
+                continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        except Exception:  # noqa: BLE001 - cannot probe -> treat as gone
+            continue
+        live.append(pid)
+        try:
+            for kid in proc.children(recursive=True):
+                try:
+                    if kid.is_running() and kid.status() != psutil.STATUS_ZOMBIE:
+                        live.append(kid.pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieError):
+                    continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return live
 
 
 # --------------------------------------------------------------------------
@@ -3906,6 +4213,14 @@ class ModelManager:
                         cwd=cwd,
                     )
 
+                # Windows: tie the engine to a private kill-on-close Job Object so an
+                # ungraceful autoloader death (crash / os._exit / re-exec / taskkill)
+                # reaps the whole engine subtree via the OS. No-op on POSIX (already
+                # covered by start_new_session + killpg) and on any Win32 failure. The
+                # handle is kept open on the LoadedModel and released once the engine
+                # is gone; see _create_kill_on_close_job for the close-on-death semantics.
+                lm_job = _create_kill_on_close_job(proc.pid)
+
                 self._engine_generation += 1
                 lm = LoadedModel(
                     model_id=model_id,
@@ -3914,6 +4229,7 @@ class ModelManager:
                     port=port,
                     process=proc,
                     pid=proc.pid,
+                    job_handle=lm_job,
                     starting_at=time.time(),
                     generation=self._engine_generation,
                     occupancy_key=occupancy.get("key", ""),
@@ -4559,6 +4875,14 @@ class ModelManager:
         killed, kill_reason = await asyncio.to_thread(_kill_proc)
         if not killed:
             log.error(f"Process termination failed for {model_id} (pid {lm.pid}): {kill_reason}")
+
+        # Release the engine's kill-on-close Job Object handle. On a verified kill the
+        # job is already empty, so this is a pure handle free (no leak across load/unload
+        # cycles). On a failed kill the close asks the kernel to force-terminate anything
+        # still in the job, a backstop that never turns the truthful killed=False verdict
+        # above into a false success.
+        _release_engine_job_handle(lm.job_handle)
+        lm.job_handle = 0
 
         # Bridge cards only: remove the derived config we wrote at launch. The path is
         # deterministic, so this also covers LRU-evict, force-reload, and timeout-failure
@@ -5819,7 +6143,14 @@ class ModelManager:
                             to_unload.append(mid)
                     for mid in to_unload:
                         log.info(f"Idle-unloading {mid}")
-                        await self._unload_unlocked(mid)
+                        result = await self._unload_unlocked(mid)
+                        if result is not None and not result.unloaded:
+                            # The model stays tracked on a failed kill, so dead-backend
+                            # recovery or a later idle pass can retry it; surface the
+                            # residual instead of silently discarding the verdict.
+                            log.warning(
+                                f"Idle unload of {mid} could not be verified dead "
+                                f"(pid {result.pid}): {result.reason}")
             except Exception as e:
                 log.warning(f"idle_reaper error: {e}")
             await asyncio.sleep(10)
@@ -7075,11 +7406,46 @@ async def restart_server():
     try:
         result = await manager.unload_all()
         if result["failed"]:
-            log.warning(f"Restart: {len(result['failed'])} model(s) failed to unload; re-exec anyway: {result['failed']}")
-    except Exception as e:  # best-effort: a failed unload must not block the restart
-        log.warning(f"Restart: unload_all raised ({e}); re-exec anyway")
+            # A failed unload leaves the model tracked and its engine possibly resident.
+            # Re-attempt once before escalating: failed models stay in manager.loaded,
+            # so this only re-processes the ones that did not go away.
+            log.warning(f"Restart: {len(result['failed'])} model(s) failed to unload; re-attempting")
+            result = await manager.unload_all()
+    except Exception as e:  # a raising unload must not be trusted as a clean release
+        log.warning(f"Restart: unload_all raised ({e}); verifying tracked engines before re-exec")
+    # Confirmed-dead gate: never re-exec while an engine we spawned is still alive. The
+    # hard exit skips atexit + the lifespan finally, so a verified-alive engine becomes
+    # an unreachable orphan holding its state file + GPU commit + base_port. Escalate
+    # each tracked engine (release its kill-on-close job handle, then force-kill /T /F)
+    # and re-verify the whole tree is gone before deciding.
+    for lm in list(manager.loaded.values()):
+        pid = lm.pid or (lm.process.pid if lm.process else 0)
+        if pid:
+            await asyncio.to_thread(_force_reap_engine_tree, pid, lm.job_handle)
+            lm.job_handle = 0  # _force_reap_engine_tree closed it; do not leave it stale
+    surviving = _live_tracked_engine_pids(manager)
+    if surviving:
+        log.error(
+            "Restart refused: engine trees still alive after re-attempt + forced kill: "
+            f"{surviving}")
+        return JSONResponse(status_code=500, content={
+            "restarted": False,
+            "surviving_pids": surviving,
+            "error": "restart refused: engine subprocesses could not be reaped",
+        })
+
+    def _reap_tracked_now() -> None:
+        # server_restart's execl-failure fallback: force-reap any still-tracked engine
+        # before os._exit(1). Largely redundant with the kill-on-close Job Object (the OS
+        # closes it at process teardown anyway), kept as belt-and-suspenders.
+        for lm in list(manager.loaded.values()):
+            pid = lm.pid or (lm.process.pid if lm.process else 0)
+            if pid:
+                _force_reap_engine_tree(pid, lm.job_handle)
+                lm.job_handle = 0  # closed above; keep the field from going stale
+
     from server_restart import restart_server_process
-    restart_server_process()  # re-execs; does not return on success
+    restart_server_process(reap_all_now=_reap_tracked_now)  # re-execs; does not return on success
 
 # ---------- state save / load ----------
 @app.post("/v1/models/{model_id}/state/save")

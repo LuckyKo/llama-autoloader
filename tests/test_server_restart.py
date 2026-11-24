@@ -98,3 +98,34 @@ def test_route_is_registered_on_app():
         f"/v1/restart not registered; restart-ish routes: "
         f"{sorted(p for p in paths if 'restart' in p.lower())}"
     )
+
+
+def test_restart_reaps_tracked_children_on_execl_failure_fallback():
+    """F-C: if os.execl returns (its failure path), the optional ``reap_all_now``
+    callable runs BEFORE os._exit(1) so a failed re-exec does not orphan tracked
+    engine children. Largely redundant with the Windows kill-on-close Job Object
+    (the OS closes it at process teardown regardless), kept as belt-and-suspenders.
+    """
+    reaps: list = []
+    with patch.object(server_restart.os, 'execl') as mock_execl, \
+         patch.object(server_restart.os, '_exit') as mock_exit:
+        restart_server_process(reap_all_now=lambda: reaps.append(1))
+
+    mock_execl.assert_called_once_with(sys.executable, sys.executable, *sys.argv)
+    assert reaps == [1], "reap_all_now must run on the execl-failure fallback"
+    mock_exit.assert_called_once_with(1)
+
+
+def test_restart_reap_error_does_not_replace_exit_code():
+    """A raising reap callable must not prevent os._exit(1) nor change its code:
+    the forced exit is the contract, the reap is best-effort."""
+    def boom():
+        raise RuntimeError("reap failed")
+
+    with patch.object(server_restart.os, 'execl') as mock_execl, \
+         patch.object(server_restart.os, '_exit') as mock_exit:
+        restart_server_process(reap_all_now=boom)
+
+    mock_execl.assert_called_once()
+    mock_exit.assert_called_once_with(1)
+
