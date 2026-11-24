@@ -1364,6 +1364,16 @@ if platform.system() == "Windows":
     _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    # Explicit argtypes are load-bearing: without them ctypes passes the 64-bit
+    # HANDLE (and the DWORD length) through its default 32-bit int conversion, which
+    # truncates the handle so SetInformationJobObject fails with INVALID_PARAMETER
+    # (err 87) and the KILL_ON_JOB_CLOSE limit is never armed.
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
+    _kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+    _kernel32.OpenProcess.argtypes = [ctypes.c_uint, wintypes.BOOL, ctypes.c_uint]
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     # get_last_error() is only populated when use_last_error=True, so the warning
     # sites in _create_kill_on_close_job log the true GetLastError of the failing call.
     _kernel32.SetInformationJobObject.use_last_error = True
