@@ -1227,6 +1227,9 @@ async function refreshAll() {
       // Bridge-card fields (defaulted for llama cards).
       engine: d.engine || 'llama',
       engine_config: d.engine_config || '',
+      // artifact is the picker's restore source (loadEditArtifactOptions): without it in
+      // the cache the edit modal falls back to the first <option> on every open/refresh.
+      artifact: d.artifact || '',
       resolved_binary: d.resolved_binary || '',
       min_free_vram_mib: d.min_free_vram_mib || 0,
       extra_args: d.extra_args || [],
@@ -1321,6 +1324,15 @@ async function loadEditArtifactOptions(engine, modelId) {
   sel.innerHTML = arts.map(a =>
     `<option value="${esc(a.path)}">${esc(a.path)}${a.has_sidecar ? ' — sidecar exists' : ' — new sidecar'}</option>`
   ).join('');
+  // Restore this model's current artifact so the picker does not reset to the
+  // first entry on every open/refresh. Match slash- and case-insensitively: the
+  // sidecar's artifact (cfg.artifact) and the scanned a.path can differ in
+  // separator/case on Windows, so map back to the exact option value.
+  const curArt = (current && current.artifact ? String(current.artifact) : '').replace(/\\/g, '/').toLowerCase();
+  if (curArt) {
+    const hit = arts.find(a => a.path.replace(/\\/g, '/').toLowerCase() === curArt);
+    if (hit) sel.value = hit.path;
+  }
   row.style.display = 'block';
   cfgInput.value = '';
   cfgInput.disabled = true;

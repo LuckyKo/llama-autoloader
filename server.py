@@ -2828,6 +2828,7 @@ class ModelManager:
                 "backend": cfg.backend,
                 "engine": cfg.engine or "llama",
                 "engine_config": cfg.engine_config,
+                "artifact": cfg.artifact,
                 "min_free_vram_mib": cfg.min_free_vram_mib,
                 "extra_args": cfg.extra_args,
                 "resolved_binary": resolved_bin,
@@ -6820,6 +6821,7 @@ async def list_models():
             # required by the WebUI field whitelist (F1); the llama payload shape is unchanged.
             "engine": m["engine"],
             "engine_config": m["engine_config"],
+            "artifact": m["artifact"],
             "resolved_binary": m["resolved_binary"],
             "min_free_vram_mib": m["min_free_vram_mib"],
             "extra_args": m["extra_args"],
